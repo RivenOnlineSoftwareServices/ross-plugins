@@ -47,6 +47,8 @@ $ErrorActionPreference = 'Stop'
 if ($Expect -eq '(empty)') { $Expect = '' }
 if (-not $Column -and $ColumnNumber -le 0) { throw 'Give -Column (header text) or -ColumnNumber.' }
 $full = (Resolve-Path -LiteralPath $Path).Path
+# Only .xlsx: that format cannot hold VBA or Excel 4.0 macro sheets, so opening it runs no code.
+if ([System.IO.Path]::GetExtension($full) -ine '.xlsx') { throw 'Only .xlsx registers are changed here (no macro-enabled files).' }
 
 $xl = $null; $wb = $null
 try {
@@ -67,8 +69,15 @@ try {
     $r0 = $used.Row; $c0 = $used.Column
     $rows = $used.Rows.Count; $cols = $used.Columns.Count
     if ($rows -lt 2) { continue }
+    # The window starts at the first row holding a value (as xlsx-lookup.ps1 does), not at UsedRange,
+    # which can begin at formatting-only rows above the data.
+    $first = -1
+    for ($r = $r0; $r -le $r0 + $rows - 1 -and $first -lt 0; $r++) {
+      if ($xl.WorksheetFunction.CountA($ws.Rows.Item($r)) -gt 0) { $first = $r }
+    }
+    if ($first -lt 0) { continue }
     $best = -1; $bestCount = 0
-    for ($r = $r0; $r -lt $r0 + [Math]::Min(10, $rows); $r++) {
+    for ($r = $first; $r -lt [Math]::Min($first + 10, $r0 + $rows); $r++) {
       $n = 0; $allText = $true
       for ($c = $c0; $c -lt $c0 + $cols; $c++) {
         $t = [string]$ws.Cells.Item($r, $c).Text
@@ -80,7 +89,9 @@ try {
     $headers = @{}
     for ($c = $c0; $c -lt $c0 + $cols; $c++) { $headers[$c] = ([string]$ws.Cells.Item($best, $c).Text).Trim() }
     $keyCols = @($headers.Keys | Where-Object { $headers[$_] -ieq $KeyHeader })
-    if ($keyCols.Count -ne 1) { continue }
+    # A sheet without a key column holds no residents (e.g. lists); one with several is ambiguous: refuse.
+    if ($keyCols.Count -gt 1) { throw "Sheet '$($ws.Name)' has $($keyCols.Count) columns headed '$KeyHeader', so its rows cannot be told apart. Nothing was changed; fix the headers first." }
+    if ($keyCols.Count -eq 0) { continue }
     $sheetsWithKey++
     $sheetHits = @()
     for ($r = $best + 1; $r -le $r0 + $rows - 1; $r++) {
