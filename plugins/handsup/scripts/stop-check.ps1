@@ -30,17 +30,36 @@ $libKey = Get-NormalPath ([string]$ws.Config.library)
 $logKey = Get-NormalPath (Join-Path $ws.Path 'log.md')
 $editTools = @('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
 $shellTools = @('Bash', 'PowerShell')
-# A shell command counts as work only when it looks like it writes something
-# (reading a file to answer a question is not work to log).
-$writeWords = '(set-content|add-content|out-file|copy-item|move-item|new-item|remove-item|rename-item|export-|writealltext|writealllines|appendalltext|writeallbytes|\.save\(|-outfile|\bcp\b|\bmv\b|\brm\b|\bmkdir\b|\btee\b|(?<![0-9&])>(?!&))'
-# A single command that appends to log.md (Add-Content or >> on a path ending log.md).
-$logWrite = '^\s*(add-content\s+(-literalpath\s+|-path\s+)?["'']?[^"'']*log\.md["'']?\s|.*>>\s*["'']?[^"'';&|]*log\.md["'']?\s*$)'
+# What a shell command does cannot be read reliably from its text, so the rule
+# is conservative: a shell command is work UNLESS every part of it is a known
+# read-only command and nothing is redirected to a file. Guessing wrong only
+# costs one extra nudge. Logging itself counts only through the Edit or Write
+# tools on log.md (what the CLAUDE.md block tells Claude to use); a shell
+# write to log.md is treated as work, so Claude is nudged once to log properly.
+$readOnly = @('get-content', 'gc', 'cat', 'type', 'get-childitem', 'gci', 'ls', 'dir', 'test-path', 'get-item', 'gi',
+    'select-string', 'sls', 'grep', 'findstr', 'head', 'tail', 'where-object', 'where', '?', 'select-object', 'select',
+    'sort-object', 'sort', 'measure-object', 'measure', 'format-table', 'ft', 'format-list', 'fl', 'out-string',
+    'write-output', 'echo', 'write-host', 'get-date', 'get-location', 'pwd', 'resolve-path', 'split-path', 'join-path',
+    'convertfrom-json', 'convertto-json', 'foreach-object', '%', 'wc', 'cd', 'set-location', 'get-process')
+function Test-ReadOnly([string]$cmd) {
+    # True only when every segment starts with a read-only command and no output
+    # goes to a file. Subexpressions and script blocks hide what runs: not read-only.
+    $c = $cmd.ToLowerInvariant() -replace '2>\s*&1', '' -replace '2>\s*(\$null|/dev/null)', '' -replace '>\s*\$null', ''
+    if ($c -match '>|\$\(|`|\{|@\(') { return $false }
+    foreach ($seg in ($c -split '&&|\|\||[;|\r\n]')) {
+        $s = $seg.Trim() -replace '^\$[a-z_][a-z0-9_]*\s*=\s*', ''
+        if (-not $s) { continue }
+        $word = ($s -split '\s+')[0]
+        if ($readOnly -notcontains $word) { return $false }
+    }
+    return $true
+}
 
 # Walk the transcript in order, numbering every tool call (several can sit in
 # one transcript line, so the count is per call, not per line). Remember the
 # last log.md edit and the last piece of work. Work is: an edit of a file in
-# the workspace or the scheme library; a shell command that names the
-# workspace or the library; or a ROSS Bridge send. A chat that only answered
+# the workspace or the scheme library; any shell command that is not plainly
+# read-only; or a ROSS Bridge or mail send. A chat that only answered
 # questions is not logged (there is nothing to log). Only lines holding a tool
 # call are parsed, to keep this fast on long chats.
 $k = 0; $lastLog = -1; $lastWork = -1
@@ -57,13 +76,9 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
             if ($p -eq $logKey) { $lastLog = $k }
             elseif (($p.StartsWith($wsKey + '\') -and -not $p.EndsWith('\tasks.md')) -or ($libKey -and $p.StartsWith($libKey + '\'))) { $lastWork = $k }
         } elseif ($shellTools -contains $tool) {
-            # This is a HandsUp chat, so any shell command that writes counts as
-            # work, whether its paths are absolute or relative. Only a command
-            # whose whole job is appending to log.md counts as the log entry;
-            # reading log.md, or naming it while writing something else, does not.
-            $cmd = ([string]$c.input.command).ToLowerInvariant()
-            if ($cmd -notmatch $writeWords) { continue }
-            if ($cmd -match $logWrite -and $cmd -notmatch '[;&|]|\r|\n') { $lastLog = $k } else { $lastWork = $k }
+            # This is a HandsUp chat: any shell command that is not plainly
+            # read-only counts as work (see Test-ReadOnly).
+            if (-not (Test-ReadOnly ([string]$c.input.command))) { $lastWork = $k }
         } elseif ($tool -like 'mcp__*' -and $tool -like '*__send') {
             $lastWork = $k
         }

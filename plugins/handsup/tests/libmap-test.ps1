@@ -1,0 +1,57 @@
+# libmap-test.ps1 - tests the library-map scan exactly as it is written in
+# skills/setup/SKILL.md. The scan's PowerShell block is extracted from the
+# skill, so the test always runs the shipped text, never a copy.
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File libmap-test.ps1 -Root <empty scratch folder>
+param([Parameter(Mandatory = $true)][string]$Root)
+$ErrorActionPreference = 'Stop'
+$fail = 0
+function Check($name, $cond) { if ($cond) { "PASS $name" } else { "FAIL $name"; $script:fail++ } }
+
+# Extract the scan block: from the "$lib = '<library>'" line to the closing fence.
+$skill = Join-Path $PSScriptRoot '..\skills\setup\SKILL.md'
+$lines = Get-Content -LiteralPath $skill -Encoding UTF8
+$start = ($lines | Select-String -SimpleMatch "`$lib = '<library>'" | Select-Object -First 1).LineNumber
+if (-not $start) { 'FAIL could not find the scan block in SKILL.md'; exit 1 }
+$block = New-Object System.Collections.Generic.List[string]
+for ($i = $start - 1; $i -lt $lines.Count; $i++) {
+    if ($lines[$i].Trim() -eq '```') { break }
+    $block.Add($lines[$i])
+}
+$block[0] = '$lib = $env:HU_LIB'
+$scan = Join-Path $Root 'scan.ps1'
+
+if (Test-Path $Root) { Remove-Item $Root -Recurse -Force }
+New-Item -ItemType Directory -Force $Root | Out-Null
+$block | Set-Content -LiteralPath $scan -Encoding UTF8
+function Scan([string]$lib) {
+    $env:HU_LIB = $lib
+    return (powershell -NoProfile -ExecutionPolicy Bypass -File $scan 2>&1 | Out-String)
+}
+
+# Fixture: a library with a junction to the outside, a hidden folder, a deep
+# tree, an archive and a file whose name must never appear.
+$lib = Join-Path $Root 'lib'; $outside = Join-Path $Root 'outside'
+New-Item -ItemType Directory -Force (Join-Path $lib 'A\b2\c3\d4'), (Join-Path $lib 'A\.hid\B'), (Join-Path $lib 'Old Archive\x'), (Join-Path $outside 'secret-folder') | Out-Null
+Set-Content (Join-Path $lib 'A\Smith ID 8001015009087.pdf') 'x'
+attrib +h (Join-Path $lib 'A\.hid') | Out-Null
+cmd /c mklink /J (Join-Path $lib 'A\jx') $outside | Out-Null
+
+$o = Scan $lib
+Check 'hidden folder is listed' ($o -match 'A\\\.hid\\B')
+Check 'junction named, not followed' ($o -match 'not followed' -and $o -notmatch 'secret-folder')
+Check 'INCOMPLETE line for the link' ($o -match 'INCOMPLETE: 1 folder link')
+Check 'DEEPER line for level 4' ($o -match 'DEEPER: 1 folder')
+Check 'archive not looked into' ($o -match 'archive, not looked into' -and $o -notmatch 'Old Archive\\x')
+Check 'no file name in the output' ($o -notmatch 'Smith' -and $o -notmatch '8001015009087')
+
+# A library that is itself a link, or sits under a linked folder, is refused.
+cmd /c mklink /J (Join-Path $Root 'rootlink') $lib | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $Root 'realparent\Scheme\A') | Out-Null
+cmd /c mklink /J (Join-Path $Root 'jparent') (Join-Path $Root 'realparent') | Out-Null
+Check 'linked root refused' ((Scan (Join-Path $Root 'rootlink')) -match 'LINK ROOT')
+Check 'library under a linked parent refused' ((Scan (Join-Path $Root 'jparent\Scheme')) -match 'LINK ROOT')
+Check 'same library through its real path is scanned' ((Scan (Join-Path $Root 'realparent\Scheme')) -notmatch 'LINK ROOT')
+Check 'archive root refused' ((Scan (Join-Path $lib 'Old Archive')) -match 'ARCHIVE ROOT')
+
+"FAILURES: $fail"
+exit $fail
