@@ -44,7 +44,7 @@ Folder: `%USERPROFILE%\HandsUp\<short name>\`; the short name must be 1 to 20 le
    $t0 = Get-Date; $maxFolders = 400; $maxSeconds = 30; $maxDepth = 3
    $queue = New-Object System.Collections.Queue
    $queue.Enqueue([pscustomobject]@{ Path = $lib; Rel = '(files in the library root)'; Depth = 0 })
-   $rows = New-Object System.Collections.Generic.List[object]; $seen = 0; $stop = ''; $unread = 0
+   $rows = New-Object System.Collections.Generic.List[object]; $seen = 0; $stop = ''; $unread = 0; $links = 0
    $rootLeaf = Split-Path -Leaf $lib
    if ($rootLeaf -like '*Archive*' -or $rootLeaf -eq '_Archived Items') { 'ARCHIVE ROOT: this folder is an archive; not scanned.'; return }
    while ($queue.Count -gt 0) {
@@ -56,13 +56,13 @@ Folder: `%USERPROFILE%\HandsUp\<short name>\`; the short name must be 1 to 20 le
        $rows.Add([pscustomobject]@{ Folder = $f.Rel; Files = ''; Types = 'archive, not looked into'; Newest = '' }); continue
      }
      $err = $null
-     $kids = @(Get-ChildItem -LiteralPath $f.Path -ErrorAction SilentlyContinue -ErrorVariable err)
+     $kids = @(Get-ChildItem -LiteralPath $f.Path -Force -ErrorAction SilentlyContinue -ErrorVariable err)
      if ($err) { $unread++; $rows.Add([pscustomobject]@{ Folder = $f.Rel; Files = ''; Types = 'could not be read'; Newest = '' }); continue }
      $files = @($kids | Where-Object { -not $_.PSIsContainer })
-     if ($f.Depth -lt $maxDepth) {
-       foreach ($d in @($kids | Where-Object { $_.PSIsContainer })) {
-         $queue.Enqueue([pscustomobject]@{ Path = $d.FullName; Rel = $d.FullName.Substring($lib.Length).TrimStart('\'); Depth = $f.Depth + 1 })
-       }
+     foreach ($d in @($kids | Where-Object { $_.PSIsContainer })) {
+       $rel = $d.FullName.Substring($lib.Length).TrimStart('\')
+       if ($d.LinkType) { $links++; $rows.Add([pscustomobject]@{ Folder = $rel; Files = ''; Types = 'link to another place, not followed'; Newest = '' }); continue }
+       if ($f.Depth -lt $maxDepth) { $queue.Enqueue([pscustomobject]@{ Path = $d.FullName; Rel = $rel; Depth = $f.Depth + 1 }) }
      }
      $types = ($files | Group-Object Extension | Sort-Object Count -Descending | Select-Object -First 3 | ForEach-Object { $e = $_.Name.TrimStart('.'); if (-not $e) { $e = 'no extension' }; "$e $($_.Count)" }) -join ', '
      $newest = ''
@@ -72,8 +72,9 @@ Folder: `%USERPROFILE%\HandsUp\<short name>\`; the short name must be 1 to 20 le
    $rows | Format-Table -AutoSize | Out-String -Width 300
    if ($stop) { "TRUNCATED: stopped at $stop with $($queue.Count) folder(s) not yet looked at." }
    if ($unread) { "INCOMPLETE: $unread folder(s) could not be read." }
+   if ($links) { "INCOMPLETE: $links folder link(s) point somewhere else and were not followed." }
    ```
-   It walks the library level by level (three levels down), never goes inside a folder whose name contains "Archive" or is `_Archived Items` (it only lists that folder's name), and lists folder names, counts and file types only, never a file name. The 400-folder and 30-second limits are best-effort: they are checked between folders, so one very slow or offline folder can still take longer; when a limit is hit it prints a `TRUNCATED` line, and a folder it cannot open is shown as "could not be read" with an `INCOMPLETE` line. If the library folder itself is an archive it prints `ARCHIVE ROOT` and scans nothing: tell the person to choose the real library folder (step 2) and do not write a map.
+   It walks the library level by level (three levels down), never goes inside a folder whose name contains "Archive" or is `_Archived Items` (it only lists that folder's name), and lists folder names, counts and file types only, never a file name. It includes hidden folders and files, and never follows a folder that is a link (junction or shortcut folder) to somewhere else: it lists its name, marks it "not followed" and prints an `INCOMPLETE` line. The 400-folder and 30-second limits are best-effort: they are checked between folders, so one very slow or offline folder can still take longer; when a limit is hit it prints a `TRUNCATED` line, and a folder it cannot open is shown as "could not be read" with an `INCOMPLETE` line. If the library folder itself is an archive it prints `ARCHIVE ROOT` and scans nothing: tell the person to choose the real library folder (step 2) and do not write a map.
 
    From that output, write `<workspace>\Wiki\library-map.md`. Start it with the heading `# Library map`, then the line `Made by HandsUp setup on <date> from folder names and file counts only. Setup replaces it when it runs again; do not edit it by hand.` Then add one short line per top-level folder saying what it seems to hold, judged from its name and its subfolders' names. Mark it "(guess)" when that is not clear. Under each top-level folder, list its subfolders with the file count and the newest date. The row `(files in the library root)` becomes one line saying how many files sit directly in the library and what types (count and types only). Archive folders are listed by name with "archive, not looked into". If the output has a `TRUNCATED` or `INCOMPLETE` line, or any "could not be read" row, say at the end of the page, in plain words, that the map is incomplete and why, so it is never read as complete. **Never put a file name in the map** (file names can hold residents' names), only folder names. Then:
    - If a folder name itself looks like a resident's name or unit (for example "Unit 12 Smith"), do not list it or anything inside it: write one line "resident folders (<count>)" and leave out every subfolder path under each of them and any file total. The same goes for any folder whose name holds a person's name or ID number, such as a list of directors' IDs: count it, never name it.
