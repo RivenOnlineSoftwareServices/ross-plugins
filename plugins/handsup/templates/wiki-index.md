@@ -8,4 +8,4 @@ Shared knowledge for the people who run <full name>. Plain Markdown in the schem
 - [[Log]]: dated changes to this wiki
 
 The rules in force are the scheme's rules documents in the library. They are not copied or reworded here.
-Never put residents' personal details, ID numbers or complaints about named residents in this wiki.
+Never put residents' personal details, ID numbers, bank details, passwords or codes (door and gate codes included), or complaints about named residents in this wiki.
