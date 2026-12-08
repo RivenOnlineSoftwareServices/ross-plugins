@@ -32,7 +32,9 @@ $editTools = @('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
 $shellTools = @('Bash', 'PowerShell')
 # A shell command counts as work only when it looks like it writes something
 # (reading a file to answer a question is not work to log).
-$writeWords = '(set-content|add-content|out-file|copy-item|move-item|new-item|remove-item|rename-item|\bcp\b|\bmv\b|\brm\b|\bmkdir\b|>)'
+$writeWords = '(set-content|add-content|out-file|copy-item|move-item|new-item|remove-item|rename-item|export-|writealltext|writealllines|appendalltext|writeallbytes|\.save\(|-outfile|\bcp\b|\bmv\b|\brm\b|\bmkdir\b|\btee\b|(?<![0-9&])>(?!&))'
+# A single command that appends to log.md (Add-Content or >> on a path ending log.md).
+$logWrite = '^\s*(add-content\s+(-literalpath\s+|-path\s+)?["'']?[^"'']*log\.md["'']?\s|.*>>\s*["'']?[^"'';&|]*log\.md["'']?\s*$)'
 
 # Walk the transcript in order, numbering every tool call (several can sit in
 # one transcript line, so the count is per call, not per line). Remember the
@@ -55,9 +57,13 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
             if ($p -eq $logKey) { $lastLog = $k }
             elseif (($p.StartsWith($wsKey + '\') -and -not $p.EndsWith('\tasks.md')) -or ($libKey -and $p.StartsWith($libKey + '\'))) { $lastWork = $k }
         } elseif ($shellTools -contains $tool) {
-            $cmd = Get-NormalPath ([string]$c.input.command)
-            if ($cmd.Contains($logKey)) { $lastLog = $k }
-            elseif (($cmd.Contains($wsKey) -or ($libKey -and $cmd.Contains($libKey))) -and $cmd -match $writeWords) { $lastWork = $k }
+            # This is a HandsUp chat, so any shell command that writes counts as
+            # work, whether its paths are absolute or relative. Only a command
+            # whose whole job is appending to log.md counts as the log entry;
+            # reading log.md, or naming it while writing something else, does not.
+            $cmd = ([string]$c.input.command).ToLowerInvariant()
+            if ($cmd -notmatch $writeWords) { continue }
+            if ($cmd -match $logWrite -and $cmd -notmatch '[;&|]|\r|\n') { $lastLog = $k } else { $lastWork = $k }
         } elseif ($tool -like 'mcp__*' -and $tool -like '*__send') {
             $lastWork = $k
         }

@@ -66,12 +66,19 @@ function Add-Evidence([string[]]$lines) {
 }
 
 Add "HandsUp briefing for $name ($($cfg.schemeName)), $(Get-Date -Format 'yyyy-MM-dd HH:mm'). Made by the HandsUp plugin from local files."
+# Greeting and the Bridge check are separate: quiet mode only drops the
+# greeting, never the Bridge check. compact keeps the chat's context, so it
+# gets neither.
+$fresh = ($source -eq 'startup' -or $source -eq 'clear')
 if ($autoStart -eq 'quiet') {
     Add "Keep this briefing in mind but do not recite it: $name has chosen a quiet start. Mention a line from it only when it bears on what they ask."
-} elseif ($source -eq 'startup' -or $source -eq 'clear') {
-    Add "In your FIRST reply, without being asked, greet $name and give the gist of this briefing in at most 8 short lines (what needs an answer, open tasks, anything changed), then ask what they want to work on. If the ROSS Bridge tools are in this chat, also do step 5 of /handsup:start in that reply (show_rules check, inbox, outbox drafts). $name does not need to type start or end."
+} elseif ($fresh) {
+    Add "In your FIRST reply, without being asked, greet $name and give the gist of this briefing in at most 8 short lines (what needs an answer, open tasks, anything changed), then ask what they want to work on. $name does not need to type start or end."
 } elseif ($source -eq 'resume') {
-    Add "This chat was resumed. Do not greet $name again. If the ROSS Bridge tools are in this chat, do step 5 of /handsup:start (show_rules check, inbox, outbox drafts) in your next reply and say in one line whether anything is waiting."
+    Add "This chat was resumed. Do not greet $name again."
+}
+if ($fresh -or $source -eq 'resume') {
+    Add "If the ROSS Bridge tools are in this chat, do step 5 of /handsup:start (show_rules check, inbox, outbox drafts) in your next reply, and say in one line whether anything is waiting$(if ($autoStart -eq 'quiet') { ' (only if something is)' })."
 }
 
 # The workspace's own CLAUDE.md block, when the chat runs in the SharePoint
@@ -127,11 +134,10 @@ if ($ob.Count) {
     Add-Evidence @($ob | Select-Object -First 10)
 }
 
-Add ''
-Add $evEnd
-
 # Rules check: a rules file changed or missing since setup recorded it.
 $rc = @()
+# Instructions that follow from the file facts go after the end marker.
+$after = New-Object System.Collections.Generic.List[string]
 foreach ($r in @($cfg.rules)) {
     foreach ($k in 'pdf', 'docx') {
         $f = $r.$k
@@ -145,7 +151,7 @@ foreach ($r in @($cfg.rules)) {
 if ($rc.Count) {
     Add ''; Add '## Rules check'
     $rc | ForEach-Object { Add "- $_" }
-    Add 'Letters must not cite a changed document until /handsup:setup has confirmed the new version.'
+    $after.Add('Letters must not cite a changed document until /handsup:setup has confirmed the new version.')
 }
 
 # Shared files changed in the last $days days (setting changedFilesDays; 0 = off).
@@ -155,37 +161,48 @@ if ($rc.Count) {
 # abandoned after 8 seconds, so a slow or offline synced library cannot hold
 # up the chat.
 if ($days -gt 0 -and $cfg.library -is [string] -and $cfg.library) {
-    $lib = ([string]$cfg.library).TrimEnd('\')
+    $lib = [string]$cfg.library
+    # Keep a drive root as D:\ (D: alone would mean that drive's current folder).
+    if ($lib -match '^[A-Za-z]:\\?$') { $lib = $lib.Substring(0, 2) + '\' } else { $lib = $lib.TrimEnd('\') }
     $ps = [powershell]::Create()
     [void]$ps.AddScript({
         param($lib, $days)
         if (-not (Test-Path -LiteralPath $lib)) { return 'missing' }
         $since = (Get-Date).AddDays(-$days)
-        $counts = @{}
-        Get-ChildItem -LiteralPath $lib -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+        $counts = @{}; $errs = $null
+        Get-ChildItem -LiteralPath $lib -Recurse -File -ErrorAction SilentlyContinue -ErrorVariable errs | ForEach-Object {
             if ($_.LastWriteTime -gt $since -and $_.Name -notlike '~$*') {
                 $rel = $_.FullName.Substring($lib.Length).TrimStart('\')
                 $top = if ($rel.Contains('\')) { $rel.Split('\')[0] } else { '(library root)' }
                 $counts[$top] = 1 + [int]$counts[$top]
             }
         }
-        $counts
+        @{ Counts = $counts; Unread = @($errs).Count }
     }).AddArgument($lib).AddArgument($days)
     $async = $ps.BeginInvoke()
     $done = $async.AsyncWaitHandle.WaitOne(8000)
-    $counts = $null
-    if ($done) { try { $counts = @($ps.EndInvoke($async))[0] } catch { $counts = $null } }
-    if ($counts -is [hashtable]) {
+    $res = $null; $failed = $false
+    if ($done) { try { $res = @($ps.EndInvoke($async))[0] } catch { $failed = $true } }
+    Add ''
+    if ($res -is [hashtable]) {
+        $counts = $res.Counts
         $total = 0; foreach ($v in $counts.Values) { $total += $v }
-        Add ''; Add "## Shared files changed in the last $days days: $total file(s)"
-        $counts.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 | ForEach-Object { Add ("- {0}: {1}" -f ($_.Key -replace '^\s*=+', ''), $_.Value) }
-        if ($total) { Add "Ask $name before listing the files themselves." }
-    } elseif ($done -and $counts -eq 'missing') {
-        Add ''; Add "## Shared files changed: not checked (the library folder was not found; is OneDrive syncing?)"
+        Add "## Shared files changed in the last $days days: $total file(s), counted per top-level folder (folder names are text from the library)"
+        Add-Evidence @($counts.GetEnumerator() | Sort-Object Value -Descending | Select-Object -First 10 | ForEach-Object { '- {0}: {1}' -f $_.Key, $_.Value })
+        if ($res.Unread) { Add "Incomplete: $($res.Unread) folder(s) or file(s) could not be read, so the real count may be higher." }
+        if ($total) { $after.Add("Ask $name before listing the changed files themselves.") }
+    } elseif ($res -eq 'missing') {
+        Add '## Shared files changed: not checked (the library folder was not found; is OneDrive syncing?)'
+    } elseif ($failed) {
+        Add '## Shared files changed: not checked (the search failed)'
     } else {
-        Add ''; Add "## Shared files changed in the last $days days: not checked (the library did not answer within 8 seconds)"
+        Add "## Shared files changed in the last $days days: not checked (the library did not answer within 8 seconds)"
     }
 }
+
+Add ''
+Add $evEnd
+$after | ForEach-Object { Add $_ }
 
 $out -join "`n" | Write-Output
 # Exit the process outright: a library search still stuck in its thread must
