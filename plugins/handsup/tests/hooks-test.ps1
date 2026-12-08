@@ -130,6 +130,15 @@ Check 'python write blocks' ((Stop-Run @($py) @{}) -match 'block')
 Check 'touch blocks' ((Stop-Run @($touch) @{}) -match 'block')
 Check 'a write hidden in a subexpression blocks' ((Stop-Run @($sub) @{}) -match 'block')
 Check 'a read-only pipeline does not block' (-not (Stop-Run @($pipe) @{}).Trim())
+# Gemini finder part 2.
+$amp = @{ type = 'tool_use'; name = 'Bash'; input = @{ command = "ls & rm -f notice.md" } }
+$pctDel = @{ type = 'tool_use'; name = 'PowerShell'; input = @{ command = "Get-ChildItem *.md | % Delete" } }
+$sortO = @{ type = 'tool_use'; name = 'Bash'; input = @{ command = "sort -o out.txt in.txt" } }
+$nb = @{ type = 'tool_use'; name = 'NotebookEdit'; input = @{ notebook_path = (Join-Path $ws 'budget.ipynb'); new_source = 'x = 1' } }
+Check 'a single & separating a write blocks' ((Stop-Run @($amp) @{}) -match 'block')
+Check '% Delete in a pipeline blocks' ((Stop-Run @($pctDel) @{}) -match 'block')
+Check 'sort -o blocks' ((Stop-Run @($sortO) @{}) -match 'block')
+Check 'NotebookEdit in the workspace blocks' ((Stop-Run @($nb) @{}) -match 'block')
 $paren = @{ type = 'tool_use'; name = 'PowerShell'; input = @{ command = "Write-Output (Set-Content letter.txt 'changed')" } }
 $procsub = @{ type = 'tool_use'; name = 'Bash'; input = @{ command = 'cat <(touch letter.txt)' } }
 Check 'a write inside parentheses blocks' ((Stop-Run @($paren) @{}) -match 'block')

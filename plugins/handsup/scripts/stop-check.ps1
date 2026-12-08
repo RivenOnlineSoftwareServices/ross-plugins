@@ -41,9 +41,9 @@ $shellTools = @('Bash', 'PowerShell')
 # write to log.md is treated as work, so Claude is nudged once to log properly.
 $readOnly = @('get-content', 'gc', 'cat', 'type', 'get-childitem', 'gci', 'ls', 'dir', 'test-path', 'get-item', 'gi',
     'select-string', 'sls', 'grep', 'findstr', 'head', 'tail', 'where-object', 'where', '?', 'select-object', 'select',
-    'sort-object', 'sort', 'measure-object', 'measure', 'format-table', 'ft', 'format-list', 'fl', 'out-string',
+    'sort-object', 'measure-object', 'measure', 'format-table', 'ft', 'format-list', 'fl', 'out-string',
     'write-output', 'echo', 'write-host', 'get-date', 'get-location', 'pwd', 'resolve-path', 'split-path', 'join-path',
-    'convertfrom-json', 'convertto-json', 'foreach-object', '%', 'wc', 'cd', 'set-location', 'get-process')
+    'convertfrom-json', 'convertto-json', 'wc', 'cd', 'set-location', 'get-process')
 function Test-ReadOnly([string]$cmd) {
     # True only when every segment starts with a read-only command and no output
     # goes to a file. Subexpressions and script blocks hide what runs: not read-only.
@@ -53,7 +53,8 @@ function Test-ReadOnly([string]$cmd) {
     # block or backtick can run or write something else: not read-only.
     $c = $cmd.ToLowerInvariant()
     if ($c -match '[<>(){}`]') { return $false }
-    foreach ($seg in ($c -split '&&|\|\||[;|\r\n]')) {
+    # A single & also separates commands in Bash (ls & rm x), so it splits too.
+    foreach ($seg in ($c -split '&&|\|\||[;|&\r\n]')) {
         $s = $seg.Trim() -replace '^\$[a-z_][a-z0-9_]*\s*=\s*', ''
         if (-not $s) { continue }
         $word = ($s -split '\s+')[0]
@@ -74,7 +75,15 @@ function Test-ReadOnly([string]$cmd) {
 $k = 0; $lastLog = -1; $lastWork = -1
 $pendingLog = @{}
 foreach ($line in [IO.File]::ReadLines($tp)) {
-    if ($line.IndexOf('"tool_use"') -lt 0 -and $line.IndexOf('"tool_result"') -lt 0) { continue }
+    if ($line.IndexOf('"tool_use"') -lt 0) {
+        # A line with only tool results is parsed only when it may answer a
+        # pending log.md edit: results can be megabytes (file reads), and
+        # parsing every one could run past the hook's time limit.
+        if ($line.IndexOf('"tool_result"') -lt 0 -or $pendingLog.Count -eq 0) { continue }
+        $hit = $false
+        foreach ($id in $pendingLog.Keys) { if ($line.IndexOf($id) -ge 0) { $hit = $true; break } }
+        if (-not $hit) { continue }
+    }
     $o = $null; try { $o = $line | ConvertFrom-Json } catch { continue }
     foreach ($c in @($o.message.content)) {
         if ($c.type -eq 'tool_result') {
@@ -89,7 +98,8 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
         $k++
         $tool = [string]$c.name
         if ($editTools -contains $tool) {
-            $p = Get-NormalPath ([string]$c.input.file_path)
+            # NotebookEdit names its file in notebook_path, the others in file_path.
+            $p = Get-NormalPath $(if ($c.input.file_path) { [string]$c.input.file_path } else { [string]$c.input.notebook_path })
             if (-not $p) { continue }
             if ($p -eq $logKey) { if ($c.id) { $pendingLog[[string]$c.id] = $k } }
             elseif ($wikiKey -and ($p -eq $wikiKey -or $p.StartsWith($wikiKey + '\'))) { continue }
