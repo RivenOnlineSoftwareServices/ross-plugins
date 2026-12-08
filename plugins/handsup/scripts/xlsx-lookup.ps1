@@ -1,0 +1,166 @@
+<#
+.SYNOPSIS
+  Finds rows in an Excel workbook (.xlsx) that contain a search term, read-only, without Excel.
+
+.DESCRIPTION
+  Purpose: HandsUp letters need a resident's details (name, erf, address, e-mail) from the scheme's own
+  register spreadsheet. This prints only the matching rows (with the header row), so Claude sees what it
+  needs for one letter and not the whole register. The workbook is opened read-only and shared, so it may
+  be open in Excel at the same time; nothing is written anywhere.
+  Works on Windows PowerShell 5.1 and PowerShell 7; needs nothing installed.
+
+.PARAMETER Path
+  The .xlsx file.
+
+.PARAMETER Find
+  The text to look for (for example an erf number or a surname). Case is ignored. A number is an erf:
+  only the key column (-KeyHeader) is searched and must equal it exactly (so erf 12 does not match 120,
+  nor a row whose phone or arrears is 12); other text matches anywhere in a cell.
+
+.PARAMETER KeyHeader
+  The key column's header (default "Erf"), used for number searches.
+
+.PARAMETER Max
+  The most matching rows to print (default 10).
+
+.OUTPUTS
+  Per sheet with matches: "Sheet: <name>", the header row, then each matching row as "Header: value" pairs.
+#>
+param(
+  [Parameter(Mandatory = $true)][string]$Path,
+  [Parameter(Mandatory = $true)][string]$Find,
+  [string]$KeyHeader = 'Erf',
+  [int]$Max = 10
+)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+$S = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
+$R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+# Any erf number may be searched; text needs at least 2 characters so a search cannot list the register.
+if ($Find.Trim() -notmatch '^[0-9]+$' -and $Find.Trim().Length -lt 2) { throw 'Search for at least 2 characters.' }
+
+# Loads XML without resolving any external entity.
+function Read-Xml($zip, [string]$name) {
+  $e = $zip.GetEntry($name)
+  if ($null -eq $e) { return $null }
+  $rd = New-Object System.IO.StreamReader($e.Open(), [System.Text.Encoding]::UTF8)
+  try { $t = $rd.ReadToEnd() } finally { $rd.Dispose() }
+  $d = New-Object System.Xml.XmlDocument
+  $d.XmlResolver = $null
+  $d.LoadXml($t)
+  return $d
+}
+
+# Column letters of a cell reference (B12 -> B) as a number (A=1).
+function Get-ColNumber([string]$ref) {
+  $n = 0
+  foreach ($ch in ($ref -replace '[0-9]', '').ToUpper().ToCharArray()) { $n = $n * 26 + ([int]$ch - 64) }
+  return $n
+}
+
+$full = (Resolve-Path -LiteralPath $Path).Path
+# Read-only and shared: works while the file is open in Excel or being synced.
+$fs = New-Object System.IO.FileStream($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+$zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Read)
+try {
+  $ns = $null
+  # Shared strings (most text cells point into this list).
+  $shared = @()
+  $ss = Read-Xml $zip 'xl/sharedStrings.xml'
+  if ($null -ne $ss) {
+    $ns = New-Object System.Xml.XmlNamespaceManager($ss.NameTable); $ns.AddNamespace('s', $S)
+    foreach ($si in $ss.SelectNodes('/s:sst/s:si', $ns)) {
+      $shared += (($si.SelectNodes('.//s:t', $ns) | ForEach-Object { $_.InnerText }) -join '')
+    }
+  }
+  # Sheet names and their files.
+  $wb = Read-Xml $zip 'xl/workbook.xml'
+  $rels = Read-Xml $zip 'xl/_rels/workbook.xml.rels'
+  $wns = New-Object System.Xml.XmlNamespaceManager($wb.NameTable); $wns.AddNamespace('s', $S); $wns.AddNamespace('r', $R)
+  $target = @{}
+  foreach ($rel in $rels.DocumentElement.ChildNodes) { if ($rel.Attributes) { $target[$rel.GetAttribute('Id')] = $rel.GetAttribute('Target') } }
+
+  $isNumber = $Find.Trim() -match '^[0-9]+$'
+  $needle = $Find.Trim().ToLowerInvariant()
+  # Output is collected and printed only at the end, after EVERY sheet's headers were checked, so an
+  # ambiguous sheet refuses the whole search before any resident row is shown.
+  $printed = 0; $out = New-Object System.Collections.ArrayList; $truncated = $false
+  foreach ($sheet in $wb.SelectNodes('/s:workbook/s:sheets/s:sheet', $wns)) {
+    $rid = $sheet.GetAttribute('id', $R)
+    $t = $target[$rid]
+    if (-not $t) { continue }
+    $entry = if ($t.StartsWith('/')) { $t.TrimStart('/') } else { 'xl/' + $t }
+    $sd = Read-Xml $zip $entry
+    if ($null -eq $sd) { continue }
+    $sns = New-Object System.Xml.XmlNamespaceManager($sd.NameTable); $sns.AddNamespace('s', $S)
+    # Pass 1: every non-empty row as column number -> text, keeping its sheet row number ($rowNum) so the
+    # header and group rows are chosen by the same physical-row rule as xlsx-update.ps1.
+    $rows = New-Object System.Collections.ArrayList
+    $rowNum = New-Object System.Collections.ArrayList
+    foreach ($row in $sd.SelectNodes('/s:worksheet/s:sheetData/s:row', $sns)) {
+      $cells = @{}
+      foreach ($c in $row.SelectNodes('s:c', $sns)) {
+        $v = $c.SelectSingleNode('s:v', $sns)
+        $type = $c.GetAttribute('t')
+        $text = if ($type -eq 's' -and $null -ne $v) { $shared[[int]$v.InnerText] }
+                elseif ($type -eq 'inlineStr') { (($c.SelectNodes('.//s:t', $sns) | ForEach-Object { $_.InnerText }) -join '') }
+                elseif ($null -ne $v) { $v.InnerText } else { '' }
+        if ($text -ne '') { $cells[(Get-ColNumber $c.GetAttribute('r'))] = $text }
+      }
+      if ($cells.Count -gt 0) { [void]$rows.Add($cells); [void]$rowNum.Add([int]$row.GetAttribute('r')) }
+    }
+    if ($rows.Count -eq 0) { continue }
+    # The header is the widest all-text row among the first 10 sheet rows from the first used row
+    # (registers often start with a title row). Blank rows count, as in Excel's UsedRange.
+    $hi = -1; $best = 0
+    for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
+      $vals = @($rows[$i].Values)
+      $allText = -not ($vals | Where-Object { ([string]$_).Trim() -match '^[0-9.,-]+$' })
+      if ($allText -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
+    }
+    $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
+    # A group row just above the header (e.g. Resident | Co-Resident | Contractor) names the columns under it,
+    # so repeated headers read as "Resident Email", "Co-Resident Email". Used only if it has 2+ labels.
+    $group = @{}
+    if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $rowNum[$hi] - 1 -and $rows[$hi - 1].Count -ge 2) {
+      $labels = $rows[$hi - 1]; $current = ''
+      $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
+      for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = ([string]$labels[$k]).Trim() }; $group[$k] = $current }
+    }
+    # A number is an erf: it is matched in the key column only, which must be exactly one column.
+    $keyCols = @($header.Keys | Where-Object { ([string]$header[$_]).Trim() -ieq $KeyHeader })
+    if ($keyCols.Count -gt 1) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$KeyHeader', so its rows cannot be told apart. Fix the headers first." }
+    if ($isNumber -and $keyCols.Count -eq 0) { continue }
+    $shown = $false
+    # Pass 2: rows below the header that contain the term.
+    for ($i = $hi + 1; $i -lt $rows.Count -and -not $truncated; $i++) {
+      $cells = $rows[$i]
+      $hit = $false
+      if ($isNumber) {
+        $hit = $cells.ContainsKey($keyCols[0]) -and ([string]$cells[$keyCols[0]]).Trim() -eq $needle
+      } else {
+        foreach ($val in $cells.Values) {
+          if (([string]$val).Trim().ToLowerInvariant().Contains($needle)) { $hit = $true; break }
+        }
+      }
+      if (-not $hit) { continue }
+      if ($printed -ge $Max) { $truncated = $true; break }
+      if (-not $shown) { [void]$out.Add("Sheet: $($sheet.GetAttribute('name'))"); $shown = $true }
+      $pairs = foreach ($k in ($cells.Keys | Sort-Object)) {
+        $h = if ($header.ContainsKey($k)) { ([string]$header[$k]).Trim() } else { "Column $k" }
+        if ($group.ContainsKey($k) -and $group[$k] -and -not $h.StartsWith($group[$k], [System.StringComparison]::OrdinalIgnoreCase)) { $h = "$($group[$k]) $h" }
+        "${h}: $($cells[$k])"
+      }
+      [void]$out.Add('- ' + ($pairs -join ' | '))
+      $printed++
+    }
+  }
+  $out | ForEach-Object { Write-Output $_ }
+  if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown. Search for something more specific before relying on this list.)" }
+  if ($printed -eq 0) {
+    if ($isNumber) { Write-Output "No row has $KeyHeader '$Find' (only sheets with exactly one '$KeyHeader' column are searched for numbers)." }
+    else { Write-Output "No row contains '$Find'." }
+  }
+} finally { $zip.Dispose(); $fs.Dispose() }
