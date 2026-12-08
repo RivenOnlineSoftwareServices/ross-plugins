@@ -130,7 +130,7 @@ try {
     }
     # A number is an erf: it is matched in the key column only, which must be exactly one column.
     $keyCols = @($header.Keys | Where-Object { ([string]$header[$_]).Trim() -ieq $KeyHeader })
-    if ($isNumber -and $keyCols.Count -gt 1) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$KeyHeader', so an erf search there would be incomplete. Fix the headers first." }
+    if ($keyCols.Count -gt 1) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$KeyHeader', so its rows cannot be told apart. Fix the headers first." }
     if ($isNumber -and $keyCols.Count -eq 0) { continue }
     $shown = $false
     # Pass 2: rows below the header that contain the term.

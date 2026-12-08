@@ -47,8 +47,23 @@ $ErrorActionPreference = 'Stop'
 if ($Expect -eq '(empty)') { $Expect = '' }
 if (-not $Column -and $ColumnNumber -le 0) { throw 'Give -Column (header text) or -ColumnNumber.' }
 $full = (Resolve-Path -LiteralPath $Path).Path
-# Only .xlsx: that format cannot hold VBA or Excel 4.0 macro sheets, so opening it runs no code.
+# Only a real macro-free .xlsx: the name AND the package contents are checked before Excel opens it,
+# so a renamed macro workbook (VBA or Excel 4.0 macro sheets) is refused and no code can run.
 if ([System.IO.Path]::GetExtension($full) -ine '.xlsx') { throw 'Only .xlsx registers are changed here (no macro-enabled files).' }
+Add-Type -AssemblyName System.IO.Compression
+$pzip = $null
+$pfs =New-Object System.IO.FileStream($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+try {
+  $pzip = New-Object System.IO.Compression.ZipArchive($pfs, [System.IO.Compression.ZipArchiveMode]::Read)
+  $ct = $pzip.GetEntry('[Content_Types].xml')
+  if ($null -eq $ct) { throw 'This file is not a normal .xlsx workbook. Nothing was changed.' }
+  $rd = New-Object System.IO.StreamReader($ct.Open())
+  try { $types = $rd.ReadToEnd() } finally { $rd.Dispose() }
+  $macroParts = @($pzip.Entries | Where-Object { $_.FullName -imatch '(vbaProject|macrosheets/|xl/dialogsheets/|intlMacrosheets/)' })
+  if ($types -notmatch 'spreadsheetml\.sheet\.main\+xml' -or $types -imatch '(macroEnabled|vbaProject|macrosheet|dialogsheet)' -or $macroParts.Count -gt 0) {
+    throw 'This workbook contains macros or is not a plain .xlsx, so it is not opened. Nothing was changed.'
+  }
+} finally { if ($pzip) { $pzip.Dispose() }; $pfs.Dispose() }
 
 $xl = $null; $wb = $null
 try {
