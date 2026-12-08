@@ -13,14 +13,21 @@
 
 .PARAMETER Out
   Optional. Where to write the Markdown (UTF-8). Without it the Markdown is written to the console.
+  An existing file is only replaced with -Replace (used for the plugin's own copies in rules\).
+
+.PARAMETER Replace
+  Allow -Out to replace an existing file. The new text is written to a temporary file first and then swapped in.
 
 .OUTPUTS
+  A SEARCH AID, not an exact copy: automatic clause numbers are not shown, and tracked changes appear as if
+  accepted. Always confirm a clause's number and exact words in the source document before quoting it.
   Markdown text: "# " for Title/Heading 1, "## " for Heading 2, "### " for Heading 3, "- " for list items,
   plain lines for everything else. Empty paragraphs are dropped. Side effect: writes -Out when given.
 #>
 param(
   [Parameter(Mandatory = $true)][string]$Path,
-  [string]$Out
+  [string]$Out,
+  [switch]$Replace
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -68,9 +75,17 @@ foreach ($p in $doc.SelectNodes('//w:body//w:p', $ns)) {
 
 $md = ($lines -join "`n") + "`n"
 if ($Out) {
-  # UTF-8 without a byte-order mark, so Claude's Read tool sees clean text.
-  [System.IO.File]::WriteAllText($Out, $md, (New-Object System.Text.UTF8Encoding($false)))
-  Write-Output "Wrote $($lines.Count) paragraphs to $Out"
+  $outFull = [System.IO.Path]::GetFullPath($Out)
+  if ((Test-Path -LiteralPath $outFull) -and -not $Replace) { throw "Refusing to overwrite an existing file (use -Replace for the plugin's own copies): $outFull" }
+  [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($outFull))
+  # UTF-8 without a byte-order mark, written to a temporary file and then swapped in.
+  $tmp = $outFull + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+  try {
+    [System.IO.File]::WriteAllText($tmp, $md, (New-Object System.Text.UTF8Encoding($false)))
+    # Without -Replace only File.Move is used, which fails if the file appeared meanwhile (never overwrites).
+    if ($Replace -and (Test-Path -LiteralPath $outFull)) { [System.IO.File]::Replace($tmp, $outFull, [NullString]::Value) } else { [System.IO.File]::Move($tmp, $outFull) }
+  } finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
+  Write-Output "Wrote $($lines.Count) paragraphs to $outFull"
 } else {
   Write-Output $md
 }

@@ -10,7 +10,9 @@ A workspace for people who run a community scheme (estate managers, building man
 - **`/handsup:letter`** drafts a letter, notice or warning on the scheme's own letterhead (Word and PDF), quoting the scheme's rules word for word with the clause number. The person checks and sends it; Claude never sends.
 - **`/handsup:start`** and **`/handsup:end`** open and close a working session: open tasks, recently changed shared files, rules changes, and a dated log.
 
-Needs: Windows, the Claude desktop app with a paid plan, OneDrive syncing the scheme's SharePoint library, and Microsoft Word for PDFs (optional).
+Needs: Windows, the Claude desktop app with a paid plan, and OneDrive syncing the scheme's SharePoint library. PDFs need Microsoft Word on the laptop; without it you get the Word file and save it as PDF yourself.
+
+If Windows blocks the plugin's scripts, Claude shows you the exact message. The plugin runs its scripts with a one-run bypass of the PowerShell execution policy and never changes your system settings; if your organisation blocks scripts entirely, ask your IT person.
 
 ### Install
 
