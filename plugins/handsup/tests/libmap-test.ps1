@@ -20,11 +20,17 @@ for ($i = $start - 1; $i -lt $lines.Count; $i++) {
 $block[0] = '$lib = $env:HU_LIB'
 $scan = Join-Path $Root 'scan.ps1'
 
-if (Test-Path $Root) { Remove-Item $Root -Recurse -Force }
+# cmd's rmdir removes a junction without going into it (Windows PowerShell
+# 5.1's Remove-Item -Recurse follows junctions, so a rerun could fail or
+# delete what a junction points to).
+if (Test-Path -LiteralPath $Root) { cmd /c rmdir /s /q "`"$Root`"" | Out-Null }
 New-Item -ItemType Directory -Force $Root | Out-Null
 $block | Set-Content -LiteralPath $scan -Encoding UTF8
 function Scan([string]$lib) {
     $env:HU_LIB = $lib
+    # Local to this function: with 'Stop', 5.1 turns the scan's stderr into a
+    # terminating error instead of capturing it as text for the checks.
+    $ErrorActionPreference = 'Continue'
     $o = (powershell -NoProfile -ExecutionPolicy Bypass -File $scan 2>&1 | Out-String)
     $script:lastExit = $LASTEXITCODE
     return $o
@@ -40,7 +46,7 @@ cmd /c mklink /J (Join-Path $lib 'A\jx') $outside | Out-Null
 
 $o = Scan $lib
 Check 'hidden folder is listed' ($o -match 'A\\\.hid\\B')
-Check 'junction named, not followed' ($o -match 'not followed' -and $o -notmatch 'secret-folder')
+Check 'junction named, not followed' ($o -match '(?m)^A\\jx\s.*not followed' -and $o -notmatch 'secret-folder')
 Check 'INCOMPLETE line for the link' ($o -match 'INCOMPLETE: 1 folder link')
 Check 'DEEPER line for level 4' ($o -match 'DEEPER: 1 folder')
 Check 'archive not looked into' ($o -match 'archive, not looked into' -and $o -notmatch 'Old Archive\\x')
@@ -50,11 +56,15 @@ Check 'no file name in the output' ($o -notmatch 'Smith' -and $o -notmatch '8001
 cmd /c mklink /J (Join-Path $Root 'rootlink') $lib | Out-Null
 New-Item -ItemType Directory -Force (Join-Path $Root 'realparent\Scheme\A') | Out-Null
 cmd /c mklink /J (Join-Path $Root 'jparent') (Join-Path $Root 'realparent') | Out-Null
-Check 'linked root refused' ((Scan (Join-Path $Root 'rootlink')) -match 'LINK ROOT')
-Check 'library under a linked parent refused' ((Scan (Join-Path $Root 'jparent\Scheme')) -match 'LINK ROOT')
+# A refusal must also scan nothing: no folder row may follow it.
+$o = Scan (Join-Path $Root 'rootlink')
+Check 'linked root refused' ($o -match 'LINK ROOT' -and $o -notmatch '(?m)^A\s')
+$o = Scan (Join-Path $Root 'jparent\Scheme')
+Check 'library under a linked parent refused' ($o -match 'LINK ROOT' -and $o -notmatch '(?m)^A\s')
 $o = Scan (Join-Path $Root 'realparent\Scheme')
 Check 'same library through its real path is scanned' ($script:lastExit -eq 0 -and $o -notmatch 'LINK ROOT' -and $o -match '(?m)^A\s+0')
-Check 'archive root refused' ((Scan (Join-Path $lib 'Old Archive')) -match 'ARCHIVE ROOT')
+$o = Scan (Join-Path $lib 'Old Archive')
+Check 'archive root refused' ($o -match 'ARCHIVE ROOT' -and $o -notmatch '(?m)^x\s')
 
 "FAILURES: $fail"
 exit $fail
