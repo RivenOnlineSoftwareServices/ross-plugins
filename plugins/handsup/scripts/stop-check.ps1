@@ -45,7 +45,10 @@ function Test-ReadOnly([string]$cmd) {
     # True only when every segment starts with a read-only command and no output
     # goes to a file. Subexpressions and script blocks hide what runs: not read-only.
     $c = $cmd.ToLowerInvariant() -replace '2>\s*&1', '' -replace '2>\s*(\$null|/dev/null)', '' -replace '>\s*\$null', ''
-    if ($c -match '>|\$\(|`|\{|@\(') { return $false }
+    # Any parenthesis (a PowerShell sub-command such as Write-Output (Set-Content ...)
+    # or Bash process substitution <( )), redirection, script block or backtick
+    # can run something else: not read-only.
+    if ($c -match '[<>(){}`]') { return $false }
     foreach ($seg in ($c -split '&&|\|\||[;|\r\n]')) {
         $s = $seg.Trim() -replace '^\$[a-z_][a-z0-9_]*\s*=\s*', ''
         if (-not $s) { continue }
@@ -60,20 +63,31 @@ function Test-ReadOnly([string]$cmd) {
 # last log.md edit and the last piece of work. Work is: an edit of a file in
 # the workspace or the scheme library; any shell command that is not plainly
 # read-only; or a ROSS Bridge or mail send. A chat that only answered
-# questions is not logged (there is nothing to log). Only lines holding a tool
-# call are parsed, to keep this fast on long chats.
+# questions is not logged (there is nothing to log). A log.md edit counts only
+# once its tool result arrives without an error (a failed Edit logged nothing).
+# Only lines holding a tool call or a tool result are parsed, to keep this fast
+# on long chats.
 $k = 0; $lastLog = -1; $lastWork = -1
+$pendingLog = @{}
 foreach ($line in [IO.File]::ReadLines($tp)) {
-    if ($line.IndexOf('"tool_use"') -lt 0) { continue }
+    if ($line.IndexOf('"tool_use"') -lt 0 -and $line.IndexOf('"tool_result"') -lt 0) { continue }
     $o = $null; try { $o = $line | ConvertFrom-Json } catch { continue }
     foreach ($c in @($o.message.content)) {
+        if ($c.type -eq 'tool_result') {
+            $id = [string]$c.tool_use_id
+            if ($id -and $pendingLog.ContainsKey($id)) {
+                if ($c.is_error -ne $true -and $pendingLog[$id] -gt $lastLog) { $lastLog = $pendingLog[$id] }
+                $pendingLog.Remove($id)
+            }
+            continue
+        }
         if ($c.type -ne 'tool_use') { continue }
         $k++
         $tool = [string]$c.name
         if ($editTools -contains $tool) {
             $p = Get-NormalPath ([string]$c.input.file_path)
             if (-not $p) { continue }
-            if ($p -eq $logKey) { $lastLog = $k }
+            if ($p -eq $logKey) { if ($c.id) { $pendingLog[[string]$c.id] = $k } }
             elseif (($p.StartsWith($wsKey + '\') -and -not $p.EndsWith('\tasks.md')) -or ($libKey -and $p.StartsWith($libKey + '\'))) { $lastWork = $k }
         } elseif ($shellTools -contains $tool) {
             # This is a HandsUp chat: any shell command that is not plainly

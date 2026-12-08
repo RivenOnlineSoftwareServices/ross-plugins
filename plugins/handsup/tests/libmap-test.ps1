@@ -25,7 +25,9 @@ New-Item -ItemType Directory -Force $Root | Out-Null
 $block | Set-Content -LiteralPath $scan -Encoding UTF8
 function Scan([string]$lib) {
     $env:HU_LIB = $lib
-    return (powershell -NoProfile -ExecutionPolicy Bypass -File $scan 2>&1 | Out-String)
+    $o = (powershell -NoProfile -ExecutionPolicy Bypass -File $scan 2>&1 | Out-String)
+    $script:lastExit = $LASTEXITCODE
+    return $o
 }
 
 # Fixture: a library with a junction to the outside, a hidden folder, a deep
@@ -50,7 +52,8 @@ New-Item -ItemType Directory -Force (Join-Path $Root 'realparent\Scheme\A') | Ou
 cmd /c mklink /J (Join-Path $Root 'jparent') (Join-Path $Root 'realparent') | Out-Null
 Check 'linked root refused' ((Scan (Join-Path $Root 'rootlink')) -match 'LINK ROOT')
 Check 'library under a linked parent refused' ((Scan (Join-Path $Root 'jparent\Scheme')) -match 'LINK ROOT')
-Check 'same library through its real path is scanned' ((Scan (Join-Path $Root 'realparent\Scheme')) -notmatch 'LINK ROOT')
+$o = Scan (Join-Path $Root 'realparent\Scheme')
+Check 'same library through its real path is scanned' ($script:lastExit -eq 0 -and $o -notmatch 'LINK ROOT' -and $o -match '(?m)^A\s+0')
 Check 'archive root refused' ((Scan (Join-Path $lib 'Old Archive')) -match 'ARCHIVE ROOT')
 
 "FAILURES: $fail"
