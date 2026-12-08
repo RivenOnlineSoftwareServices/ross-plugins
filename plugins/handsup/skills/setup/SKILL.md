@@ -47,8 +47,15 @@ Folder: `%USERPROFILE%\HandsUp\<short name>\`; the short name must be 1 to 20 le
    $rows = New-Object System.Collections.Generic.List[object]; $seen = 0; $stop = ''; $unread = 0; $links = 0; $deeper = 0
    $rootLeaf = Split-Path -Leaf $lib
    if ($rootLeaf -like '*Archive*' -or $rootLeaf -eq '_Archived Items') { 'ARCHIVE ROOT: this folder is an archive; not scanned.'; return }
-   $rootItem = Get-Item -LiteralPath $lib -Force -ErrorAction SilentlyContinue
-   if (-not $rootItem -or $rootItem.LinkType) { 'LINK ROOT: this folder is a link to another place, or could not be read; not scanned.'; return }
+   $p = $lib; $linked = $false
+   while ($p) {
+     $it = Get-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
+     if (-not $it -or $it.LinkType) { $linked = $true; break }
+     $up = Split-Path -Parent $p
+     if (-not $up -or $up -eq $p) { break }
+     $p = $up
+   }
+   if ($linked) { 'LINK ROOT: this folder, or a folder above it, is a link to another place or could not be read; not scanned.'; return }
    while ($queue.Count -gt 0) {
      if ($seen -ge $maxFolders) { $stop = "the $maxFolders-folder limit"; break }
      if (((Get-Date) - $t0).TotalSeconds -gt $maxSeconds) { $stop = "the $maxSeconds-second limit"; break }
@@ -77,7 +84,7 @@ Folder: `%USERPROFILE%\HandsUp\<short name>\`; the short name must be 1 to 20 le
    if ($links) { "INCOMPLETE: $links folder link(s) point somewhere else and were not followed." }
    if ($deeper) { "DEEPER: $deeper folder(s) below level $maxDepth were not listed (this map stops three levels down)." }
    ```
-   It walks the library level by level (three levels down), never goes inside a folder whose name contains "Archive" or is `_Archived Items` (it only lists that folder's name), and lists folder names, counts and file types only, never a file name. It includes hidden folders and files, and never follows a folder that is a link (junction or shortcut folder) to somewhere else: it lists its name, marks it "not followed" and prints an `INCOMPLETE` line. The 400-folder and 30-second limits are best-effort: they are checked between folders, so one very slow or offline folder can still take longer; when a limit is hit it prints a `TRUNCATED` line, and a folder it cannot open is shown as "could not be read" with an `INCOMPLETE` line. If the library folder itself is an archive it prints `ARCHIVE ROOT`, and if it is a link to another place it prints `LINK ROOT`; either way it scans nothing: tell the person to choose the real library folder (step 2) and do not write a map.
+   It walks the library level by level (three levels down), never goes inside a folder whose name contains "Archive" or is `_Archived Items` (it only lists that folder's name), and lists folder names, counts and file types only, never a file name. It includes hidden folders and files, and never follows a folder that is a link (junction or shortcut folder) to somewhere else: it lists its name, marks it "not followed" and prints an `INCOMPLETE` line. The 400-folder and 30-second limits are best-effort: they are checked between folders, so one very slow or offline folder can still take longer; when a limit is hit it prints a `TRUNCATED` line, and a folder it cannot open is shown as "could not be read" with an `INCOMPLETE` line. If the library folder itself is an archive it prints `ARCHIVE ROOT`, and if it, or any folder above it, is a link to another place it prints `LINK ROOT`; either way it scans nothing: tell the person to choose the real library folder (step 2) and do not write a map.
 
    From that output, write `<workspace>\Wiki\library-map.md`. Start it with the heading `# Library map`, then the line `Made by HandsUp setup on <date> from folder names and file counts only. Setup replaces it when it runs again; do not edit it by hand.` Then add one short line per top-level folder saying what it seems to hold, judged from its name and its subfolders' names. Mark it "(guess)" when that is not clear. Under each top-level folder, list its subfolders with the file count and the newest date. The row `(files in the library root)` becomes one line saying how many files sit directly in the library and what types (count and types only). Archive folders are listed by name with "archive, not looked into". If the output has a `TRUNCATED`, `INCOMPLETE` or `DEEPER` line, or any "could not be read" row, say at the end of the page, in plain words, that the map is incomplete and why, so it is never read as complete. **Never put a file name in the map** (file names can hold residents' names), only folder names. Then:
    - If a folder name itself looks like a resident's name or unit (for example "Unit 12 Smith"), do not list it or anything inside it: write one line "resident folders (<count>)" and leave out every subfolder path under each of them and any file total. The same goes for any folder whose name holds a person's name, an ID number, a bank or account number, a password or a code (door, gate or alarm codes included), such as a list of directors' IDs: count it as "folders with private details in the name (<count>)", never name it, and leave out every path under it.
