@@ -105,7 +105,7 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
 }
 
 if ($lastWork -gt $lastLog) {
-    $name = [string]$ws.Config.person
+    $name = (([string]$ws.Config.person) -replace '[\r\n]+', ' ').Trim()
     $reason = "HandsUp: you changed files in $name's workspace after the last log.md entry. Before finishing: add one line per thing done to log.md (- <date>: <what>), update tasks.md, and file anything worth keeping in the private wiki (its log.md and state.md), as the CLAUDE.md block says. Do it quietly, then finish your reply with one short line saying it is logged."
     @{ decision = 'block'; reason = $reason } | ConvertTo-Json -Compress | Write-Output
 }

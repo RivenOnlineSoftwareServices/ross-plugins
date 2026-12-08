@@ -19,7 +19,11 @@ $source = if ($inp -and $inp.source) { [string]$inp.source } else { 'startup' }
 $ws = Find-HandsUpWorkspace $cwd
 if (-not $ws) { exit 0 }
 $cfg = $ws.Config
-$name = [string]$cfg.person
+# Name and scheme name go into the hook's own instruction lines, so they are
+# reduced to one plain line (no line breaks, no marker-like '=' runs).
+function Get-OneLine([string]$s) { return (($s -replace '[\r\n]+', ' ') -replace '={3,}', '= = =').Trim() }
+$name = Get-OneLine ([string]$cfg.person)
+$scheme = Get-OneLine ([string]$cfg.schemeName)
 $wiki = if ($cfg.privateWiki) { [string]$cfg.privateWiki } else { Join-Path $ws.Path 'Wiki' }
 
 # Settings (handsup.json "settings", changed with /handsup:settings).
@@ -41,19 +45,6 @@ function Get-Lines([string]$file, [int]$max) {
     return @(Get-Content -LiteralPath $file -Encoding UTF8 -TotalCount $max)
 }
 
-function Get-Section([string]$file, [string]$heading, [int]$max) {
-    # Lines under the first line containing $heading, up to the next heading
-    # (a line starting with # or **), at most $max.
-    if (-not (Test-Path -LiteralPath $file)) { return @() }
-    $res = @(); $in = $false
-    foreach ($l in Get-Content -LiteralPath $file -Encoding UTF8) {
-        if (-not $in) { if ($l -like "*$heading*") { $in = $true }; continue }
-        if ($l -match '^\s*(#|\*\*)') { break }
-        if ($l.Trim()) { $res += $l; if ($res.Count -ge $max) { break } }
-    }
-    return $res
-}
-
 
 # Everything copied from files (memories, wiki, tasks, log, outbox, mail summary)
 # goes between two fixed marker lines, so Claude can tell the hook's own
@@ -69,7 +60,7 @@ function Add-Evidence([string[]]$lines) {
     }
 }
 
-Add "HandsUp briefing for $name ($($cfg.schemeName)), $(Get-Date -Format 'yyyy-MM-dd HH:mm'). Made by the HandsUp plugin from local files."
+Add "HandsUp briefing for $name ($scheme), $(Get-Date -Format 'yyyy-MM-dd HH:mm'). Made by the HandsUp plugin from local files."
 # Greeting and the Bridge check are separate: quiet mode only drops the
 # greeting, never the Bridge check. compact keeps the chat's context, so it
 # gets neither.

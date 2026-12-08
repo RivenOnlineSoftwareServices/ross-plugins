@@ -51,15 +51,17 @@ function Find-HandsUpWorkspace([string]$cwd) {
     $c = Get-NormalPath $cwd
     if (-not $c) { return $null }
 
-    # 1. The chat runs in the workspace itself.
+    # 1. The chat runs in the workspace itself. Only a folder directly inside
+    # %USERPROFILE%\HandsUp counts: a handsup.json anywhere else (a shared
+    # library folder others can write to) is never trusted.
+    $root = Join-Path $env:USERPROFILE 'HandsUp'
     $own = Join-Path $cwd 'handsup.json'
-    if (Test-Path -LiteralPath $own) {
+    if ((Get-NormalPath (Split-Path -Parent $c)) -eq (Get-NormalPath $root) -and (Test-Path -LiteralPath $own)) {
         $j = Read-HandsUpJson $own
         if ($j) { return [pscustomobject]@{ Path = $cwd.TrimEnd('\'); Config = $j; InWorkspace = $true } }
     }
 
     # 2. The chat runs in (or under) a scheme library that a workspace names.
-    $root = Join-Path $env:USERPROFILE 'HandsUp'
     if (-not (Test-Path -LiteralPath $root)) { return $null }
     foreach ($d in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
         # Each workspace on its own: a broken one (bad JSON, a library value that
