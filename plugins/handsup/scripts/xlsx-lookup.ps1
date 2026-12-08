@@ -110,6 +110,14 @@ try {
       if ($allText -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
+    # A group row just above the header (e.g. Resident | Co-Resident | Contractor) names the columns under it,
+    # so repeated headers read as "Resident Email", "Co-Resident Email". Used only if it has 2+ labels.
+    $group = @{}
+    if ($hi -ge 1 -and $rows[$hi - 1].Count -ge 2) {
+      $labels = $rows[$hi - 1]; $current = ''
+      $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
+      for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = ([string]$labels[$k]).Trim() }; $group[$k] = $current }
+    }
     $shown = $false
     # Pass 2: rows below the header that contain the term.
     for ($i = $hi + 1; $i -lt $rows.Count; $i++) {
@@ -123,7 +131,8 @@ try {
       if (-not $hit) { continue }
       if (-not $shown) { Write-Output "Sheet: $($sheet.GetAttribute('name'))"; $shown = $true }
       $pairs = foreach ($k in ($cells.Keys | Sort-Object)) {
-        $h = if ($header.ContainsKey($k)) { $header[$k] } else { "Column $k" }
+        $h = if ($header.ContainsKey($k)) { ([string]$header[$k]).Trim() } else { "Column $k" }
+        if ($group.ContainsKey($k) -and $group[$k] -and -not $h.StartsWith($group[$k], [System.StringComparison]::OrdinalIgnoreCase)) { $h = "$($group[$k]) $h" }
         "${h}: $($cells[$k])"
       }
       Write-Output ('- ' + ($pairs -join ' | '))

@@ -23,6 +23,8 @@
   The key column's header (default "Erf").
 .PARAMETER Column
   The header of the column to change, e.g. "Email". If several columns share that header, use -ColumnNumber.
+.PARAMETER Group
+  The group label above the header (e.g. Resident, Co-Resident, Contractor) when several columns share a header.
 .PARAMETER ColumnNumber
   The column number (A=1) instead of -Column.
 .PARAMETER Expect
@@ -35,11 +37,14 @@ param(
   [Parameter(Mandatory = $true)][string]$Key,
   [string]$KeyHeader = 'Erf',
   [string]$Column,
+  [string]$Group,
   [int]$ColumnNumber = 0,
   [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Expect,
   [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value
 )
 $ErrorActionPreference = 'Stop'
+# '(empty)' stands for an empty cell: some shells drop an empty '' argument.
+if ($Expect -eq '(empty)') { $Expect = '' }
 if (-not $Column -and $ColumnNumber -le 0) { throw 'Give -Column (header text) or -ColumnNumber.' }
 $full = (Resolve-Path -LiteralPath $Path).Path
 
@@ -80,11 +85,25 @@ try {
   $ws = $found.ws
 
   # The target column.
+  # Group labels in the row above the header (e.g. Resident | Co-Resident | Contractor) cover the columns to their right.
+  $groupOf = @{}
+  if ($found.header -gt 1) {
+    $current = ''
+    foreach ($c in ($found.headers.Keys | Sort-Object)) {
+      $g = ([string]$ws.Cells.Item($found.header - 1, $c).Text).Trim()
+      if ($g -ne '') { $current = $g }
+      $groupOf[$c] = $current
+    }
+  }
   if ($ColumnNumber -gt 0) { $col = $ColumnNumber }
   else {
     $cands = @($found.headers.Keys | Where-Object { $found.headers[$_] -ieq $Column.Trim() } | Sort-Object)
-    if ($cands.Count -eq 0) { throw "No column headed '$Column'." }
-    if ($cands.Count -gt 1) { throw "Several columns are headed '$Column' (numbers $($cands -join ', ')); use -ColumnNumber with the right one." }
+    if ($Group) { $cands = @($cands | Where-Object { $groupOf[$_] -ieq $Group.Trim() }) }
+    if ($cands.Count -eq 0) { throw "No column headed '$Column'$(if ($Group) { " under '$Group'" })." }
+    if ($cands.Count -gt 1) {
+      $names = ($cands | ForEach-Object { "'$($groupOf[$_])'" }) -join ', '
+      throw "Several columns are headed '$Column' (under $names); add -Group with the right one."
+    }
     $col = $cands[0]
   }
   if ($col -eq $found.keyCol) { throw 'The key column itself is not changed here.' }
@@ -103,7 +122,7 @@ try {
   # Write as text when the value is not a plain number, so phone numbers keep leading zeros.
   if ($Value -match '^[0-9]+(\.[0-9]+)?$' -and $Value -notmatch '^0[0-9]') { $cell.Value2 = [double]$Value } else { $cell.NumberFormat = '@'; $cell.Value2 = $Value }
   $wb.Save()
-  Write-Output "Changed: sheet '$($ws.Name)', $KeyHeader $Key, column '$($found.headers[$col])': '$old' -> '$Value'"
+  Write-Output "Changed: sheet '$($ws.Name)', $KeyHeader $Key, column '$(($groupOf[$col] + ' ' + $found.headers[$col]).Trim())': '$old' -> '$Value'"
 } finally {
   if ($null -ne $wb) { try { $wb.Close($false) } catch { }; try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb) } catch { } }
   if ($null -ne $xl) { try { $xl.Quit() } catch { }; try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($xl) } catch { } }
