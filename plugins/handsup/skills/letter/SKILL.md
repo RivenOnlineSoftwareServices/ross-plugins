@@ -43,7 +43,8 @@ title: <title>
 Start a line with `| ` when it must be written exactly as typed. Keep it short, firm and polite: what happened, the rule, what is needed, by when, next step.
 
 ## 4. Make the letter
-`powershell -NoProfile -ExecutionPolicy Bypass -File '${CLAUDE_PLUGIN_ROOT}\scripts\new-letter.ps1' -Template '<letterhead>' -Content '<workspace>\letters\_draft-<yyyyMMdd-HHmmss>.txt' -OutDir '<workspace>\letters' -BaseName '<yyyy-mm-dd>-<short-topic>' -Pdf`
+`powershell -NoProfile -ExecutionPolicy Bypass -File '${CLAUDE_PLUGIN_ROOT}\scripts\new-letter.ps1' -Template '<letterhead>' -Content '<workspace>\letters\_draft-<yyyyMMdd-HHmmss>.txt' -OutDir '<library>\<short name> Letters' -BaseName '<yyyy-mm-dd>-<short-topic>' -Pdf`
+Letters are saved in the scheme's SharePoint (`<library>\<short name> Letters\`, created if missing) so the board sees them; drafts stay in `letters\` on this laptop.
 It picks a free name and never overwrites. Report only the files it printed (a PDF only if it printed one).
 
 ## 5. Check and hand over
