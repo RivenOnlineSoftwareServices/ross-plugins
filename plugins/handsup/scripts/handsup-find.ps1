@@ -25,9 +25,24 @@ function Get-HandsUpSetting($cfg, [string]$name, $default) {
     #   autoStart  "greet" | "quiet" | "off"  (default "greet")
     #   autoLog    true | false                (default true)
     #   changedFilesDays  0-30, 0 = off        (default 7)
+    # A value of the wrong type or outside its allowed values (for example
+    # "autoLog": "false" as a string) is ignored and the default is used.
     if ($cfg -and $cfg.settings -and ($cfg.settings.PSObject.Properties.Name -contains $name)) {
         $v = $cfg.settings.$name
-        if ($null -ne $v) { return $v }
+        if ($null -eq $v) { return $default }
+        if ($default -is [bool]) { if ($v -is [bool]) { return $v }; return $default }
+        if ($default -is [int]) {
+            if (($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) -and [math]::Floor([double]$v) -eq [double]$v) {
+                return [int][math]::Max(-1000, [math]::Min(1000, [double]$v))
+            }
+            return $default
+        }
+        if ($default -is [string]) {
+            if ($v -is [string] -and $name -eq 'autoStart' -and @('greet', 'quiet', 'off') -notcontains $v.ToLowerInvariant()) { return $default }
+            if ($v -is [string]) { return $v }
+            return $default
+        }
+        return $v
     }
     return $default
 }
@@ -47,19 +62,24 @@ function Find-HandsUpWorkspace([string]$cwd) {
     $root = Join-Path $env:USERPROFILE 'HandsUp'
     if (-not (Test-Path -LiteralPath $root)) { return $null }
     foreach ($d in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
-        $f = Join-Path $d.FullName 'handsup.json'
-        if (-not (Test-Path -LiteralPath $f)) { continue }
-        $j = Read-HandsUpJson $f
-        if (-not $j -or -not $j.library) { continue }
-        $lib = Get-NormalPath ([string]$j.library)
-        # Also the folder directly above the library (the synced organisation
-        # folder, which can hold several of the scheme's libraries), but never
-        # the user's home folder itself, which sits above everything.
-        $parent = Get-NormalPath (Split-Path -Parent ([string]$j.library))
-        $isParent = ($c -eq $parent -and $c -ne (Get-NormalPath $env:USERPROFILE))
-        if ($c -eq $lib -or $c.StartsWith($lib + '\') -or $isParent) {
-            return [pscustomobject]@{ Path = $d.FullName; Config = $j; InWorkspace = $false }
-        }
+        # Each workspace on its own: a broken one (bad JSON, a library value that
+        # is not a usable path) is skipped and the next one is still checked.
+        try {
+            $f = Join-Path $d.FullName 'handsup.json'
+            if (-not (Test-Path -LiteralPath $f)) { continue }
+            $j = Read-HandsUpJson $f
+            if (-not $j -or -not ($j.library -is [string]) -or -not [IO.Path]::IsPathRooted($j.library)) { continue }
+            $lib = Get-NormalPath $j.library
+            if (-not $lib) { continue }
+            # Also the folder directly above the library (the synced organisation
+            # folder, which can hold several of the scheme's libraries), but never
+            # the user's home folder itself, which sits above everything.
+            $parent = Get-NormalPath ([IO.Path]::GetDirectoryName($j.library.TrimEnd('\', '/')))
+            $isParent = ($parent -and $c -eq $parent -and $c -ne (Get-NormalPath $env:USERPROFILE))
+            if ($c -eq $lib -or $c.StartsWith($lib + '\') -or $isParent) {
+                return [pscustomobject]@{ Path = $d.FullName; Config = $j; InWorkspace = $false }
+            }
+        } catch { continue }
     }
     return $null
 }
