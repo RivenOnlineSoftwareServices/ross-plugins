@@ -13,8 +13,12 @@
   The .xlsx file.
 
 .PARAMETER Find
-  The text to look for (for example an erf number or a surname). Case is ignored. For a number, a cell
-  must equal it exactly (so erf 12 does not match 120); other text matches anywhere in a cell.
+  The text to look for (for example an erf number or a surname). Case is ignored. A number is an erf:
+  only the key column (-KeyHeader) is searched and must equal it exactly (so erf 12 does not match 120,
+  nor a row whose phone or arrears is 12); other text matches anywhere in a cell.
+
+.PARAMETER KeyHeader
+  The key column's header (default "Erf"), used for number searches.
 
 .PARAMETER Max
   The most matching rows to print (default 10).
@@ -25,6 +29,7 @@
 param(
   [Parameter(Mandatory = $true)][string]$Path,
   [Parameter(Mandatory = $true)][string]$Find,
+  [string]$KeyHeader = 'Erf',
   [int]$Max = 10
 )
 $ErrorActionPreference = 'Stop'
@@ -33,7 +38,8 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 $S = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 $R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
-if ($Find.Trim().Length -lt 2) { throw 'Search for at least 2 characters.' }
+# Any erf number may be searched; text needs at least 2 characters so a search cannot list the register.
+if ($Find.Trim() -notmatch '^[0-9]+$' -and $Find.Trim().Length -lt 2) { throw 'Search for at least 2 characters.' }
 
 # Loads XML without resolving any external entity.
 function Read-Xml($zip, [string]$name) {
@@ -88,8 +94,10 @@ try {
     $sd = Read-Xml $zip $entry
     if ($null -eq $sd) { continue }
     $sns = New-Object System.Xml.XmlNamespaceManager($sd.NameTable); $sns.AddNamespace('s', $S)
-    # Pass 1: every non-empty row as column number -> text.
+    # Pass 1: every non-empty row as column number -> text, keeping its sheet row number ($rowNum) so the
+    # header and group rows are chosen by the same physical-row rule as xlsx-update.ps1.
     $rows = New-Object System.Collections.ArrayList
+    $rowNum = New-Object System.Collections.ArrayList
     foreach ($row in $sd.SelectNodes('/s:worksheet/s:sheetData/s:row', $sns)) {
       $cells = @{}
       foreach ($c in $row.SelectNodes('s:c', $sns)) {
@@ -100,11 +108,13 @@ try {
                 elseif ($null -ne $v) { $v.InnerText } else { '' }
         if ($text -ne '') { $cells[(Get-ColNumber $c.GetAttribute('r'))] = $text }
       }
-      if ($cells.Count -gt 0) { [void]$rows.Add($cells) }
+      if ($cells.Count -gt 0) { [void]$rows.Add($cells); [void]$rowNum.Add([int]$row.GetAttribute('r')) }
     }
-    # The header is the widest all-text row among the first 10 (registers often start with a title row).
+    if ($rows.Count -eq 0) { continue }
+    # The header is the widest all-text row among the first 10 sheet rows from the first used row
+    # (registers often start with a title row). Blank rows count, as in Excel's UsedRange.
     $hi = -1; $best = 0
-    for ($i = 0; $i -lt [Math]::Min(10, $rows.Count); $i++) {
+    for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
       $allText = -not ($vals | Where-Object { ([string]$_).Trim() -match '^[0-9.,-]+$' })
       if ($allText -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
@@ -113,20 +123,25 @@ try {
     # A group row just above the header (e.g. Resident | Co-Resident | Contractor) names the columns under it,
     # so repeated headers read as "Resident Email", "Co-Resident Email". Used only if it has 2+ labels.
     $group = @{}
-    if ($hi -ge 1 -and $rows[$hi - 1].Count -ge 2) {
+    if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $rowNum[$hi] - 1 -and $rows[$hi - 1].Count -ge 2) {
       $labels = $rows[$hi - 1]; $current = ''
       $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
       for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = ([string]$labels[$k]).Trim() }; $group[$k] = $current }
     }
+    # A number is an erf: it is matched in the key column only, which must be exactly one column.
+    $keyCols = @($header.Keys | Where-Object { ([string]$header[$_]).Trim() -ieq $KeyHeader })
+    if ($isNumber -and $keyCols.Count -ne 1) { continue }
     $shown = $false
     # Pass 2: rows below the header that contain the term.
     for ($i = $hi + 1; $i -lt $rows.Count; $i++) {
       $cells = $rows[$i]
       $hit = $false
-      foreach ($val in $cells.Values) {
-        $l = ([string]$val).Trim().ToLowerInvariant()
-        if ($isNumber) { if ($l -eq $needle) { $hit = $true; break } }
-        elseif ($l.Contains($needle)) { $hit = $true; break }
+      if ($isNumber) {
+        $hit = $cells.ContainsKey($keyCols[0]) -and ([string]$cells[$keyCols[0]]).Trim() -eq $needle
+      } else {
+        foreach ($val in $cells.Values) {
+          if (([string]$val).Trim().ToLowerInvariant().Contains($needle)) { $hit = $true; break }
+        }
       }
       if (-not $hit) { continue }
       if (-not $shown) { Write-Output "Sheet: $($sheet.GetAttribute('name'))"; $shown = $true }
@@ -140,5 +155,8 @@ try {
       if ($printed -ge $Max) { Write-Output "(stopped at $Max rows; search for something more specific)"; break }
     }
   }
-  if ($printed -eq 0) { Write-Output "No row contains '$Find'." }
+  if ($printed -eq 0) {
+    if ($isNumber) { Write-Output "No row has $KeyHeader '$Find' (only sheets with exactly one '$KeyHeader' column are searched for numbers)." }
+    else { Write-Output "No row contains '$Find'." }
+  }
 } finally { $zip.Dispose(); $fs.Dispose() }

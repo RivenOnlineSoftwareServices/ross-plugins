@@ -53,12 +53,15 @@ try {
   $xl = New-Object -ComObject Excel.Application
   $xl.Visible = $false
   $xl.DisplayAlerts = $false
+  # Never run macros in the register: msoAutomationSecurityForceDisable (3), set before opening.
+  $xl.AutomationSecurity = 3
   # UpdateLinks = 0 (never), ReadOnly = false.
   $wb = $xl.Workbooks.Open($full, 0, $false)
   if ($wb.ReadOnly) { throw 'The register is open by someone else or locked, so it opened read-only. Nothing was changed; try again when it is closed.' }
 
   # Find the sheet, header row and key column: the header is the widest all-text row in the first 10.
-  $found = $null
+  # Every sheet is checked, and the key must be on exactly one row across the whole workbook.
+  $found = $null; $sheetsWithKey = 0; $allHits = 0
   foreach ($ws in $wb.Worksheets) {
     $used = $ws.UsedRange
     $r0 = $used.Row; $c0 = $used.Column
@@ -78,10 +81,16 @@ try {
     for ($c = $c0; $c -lt $c0 + $cols; $c++) { $headers[$c] = ([string]$ws.Cells.Item($best, $c).Text).Trim() }
     $keyCols = @($headers.Keys | Where-Object { $headers[$_] -ieq $KeyHeader })
     if ($keyCols.Count -ne 1) { continue }
-    $found = @{ ws = $ws; header = $best; headers = $headers; keyCol = $keyCols[0]; last = $r0 + $rows - 1 }
-    break
+    $sheetsWithKey++
+    $sheetHits = @()
+    for ($r = $best + 1; $r -le $r0 + $rows - 1; $r++) {
+      if (([string]$ws.Cells.Item($r, $keyCols[0]).Text).Trim() -eq $Key.Trim()) { $sheetHits += $r }
+    }
+    $allHits += $sheetHits.Count
+    if ($sheetHits.Count -ge 1) { $found = @{ ws = $ws; header = $best; headers = $headers; keyCol = $keyCols[0]; hits = $sheetHits } }
   }
-  if ($null -eq $found) { throw "No sheet has exactly one column headed '$KeyHeader'." }
+  if ($sheetsWithKey -eq 0) { throw "No sheet has exactly one column headed '$KeyHeader'." }
+  if ($allHits -ne 1) { throw "Found $allHits rows with $KeyHeader '$Key' across the workbook; exactly one is needed. Nothing was changed." }
   $ws = $found.ws
 
   # The target column.
@@ -108,16 +117,12 @@ try {
   }
   if ($col -eq $found.keyCol) { throw 'The key column itself is not changed here.' }
 
-  # The row: exactly one with this key.
-  $hits = @()
-  for ($r = $found.header + 1; $r -le $found.last; $r++) {
-    if (([string]$ws.Cells.Item($r, $found.keyCol).Text).Trim() -eq $Key.Trim()) { $hits += $r }
-  }
-  if ($hits.Count -ne 1) { throw "Found $($hits.Count) rows with $KeyHeader '$Key'; exactly one is needed. Nothing was changed." }
-  $cell = $ws.Cells.Item($hits[0], $col)
+  # The row: the one row with this key (checked across the workbook above).
+  $cell = $ws.Cells.Item($found.hits[0], $col)
   if ($cell.HasFormula) { throw 'That cell holds a formula; it is not changed here.' }
   $old = [string]$cell.Text
-  if ($old.Trim() -ne $Expect.Trim()) { throw "The cell now holds '$old', not the expected '$Expect' (someone may have changed it). Nothing was changed." }
+  # Exact, case-sensitive comparison: a change in case or spacing by someone else also counts as a change.
+  if (-not [string]::Equals($old, $Expect, [System.StringComparison]::Ordinal)) { throw "The cell now holds '$old', not the expected '$Expect' (someone may have changed it). Nothing was changed." }
 
   # Write as text when the value is not a plain number, so phone numbers keep leading zeros.
   if ($Value -match '^[0-9]+(\.[0-9]+)?$' -and $Value -notmatch '^0[0-9]') { $cell.Value2 = [double]$Value } else { $cell.NumberFormat = '@'; $cell.Value2 = $Value }
@@ -125,5 +130,5 @@ try {
   Write-Output "Changed: sheet '$($ws.Name)', $KeyHeader $Key, column '$(($groupOf[$col] + ' ' + $found.headers[$col]).Trim())': '$old' -> '$Value'"
 } finally {
   if ($null -ne $wb) { try { $wb.Close($false) } catch { }; try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb) } catch { } }
-  if ($null -ne $xl) { try { $xl.Quit() } catch { }; try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($xl) } catch { } }
+  if ($null -ne $xl) { try { $xl.AutomationSecurity = 1 } catch { }; try { $xl.Quit() } catch { }; try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($xl) } catch { } }
 }
