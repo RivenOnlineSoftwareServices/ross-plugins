@@ -12,7 +12,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 # Hook input (JSON on stdin): cwd, and source = startup | resume | clear | compact.
 $inp = $null
-try { $inp = [Console]::In.ReadToEnd() | ConvertFrom-Json } catch { }
+try { $inp = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))).ReadToEnd() | ConvertFrom-Json } catch { }
 $cwd = if ($inp -and $inp.cwd) { [string]$inp.cwd } else { (Get-Location).Path }
 $source = if ($inp -and $inp.source) { [string]$inp.source } else { 'startup' }
 
@@ -154,7 +154,7 @@ foreach ($r in @($cfg.rules)) {
 }
 if ($rc.Count) {
     Add ''; Add '## Rules check'
-    $rc | ForEach-Object { Add "- $_" }
+    Add-Evidence @($rc | ForEach-Object { "- $_" })
     $after.Add('Letters must not cite a changed document until /handsup:setup has confirmed the new version.')
 }
 

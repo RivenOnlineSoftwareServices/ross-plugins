@@ -13,7 +13,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 . (Join-Path $PSScriptRoot 'handsup-find.ps1')
 
 $inp = $null
-try { $inp = [Console]::In.ReadToEnd() | ConvertFrom-Json } catch { exit 0 }
+try { $inp = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))).ReadToEnd() | ConvertFrom-Json } catch { exit 0 }
 if (-not $inp -or $inp.stop_hook_active) { exit 0 }
 
 $cwd = if ($inp.cwd) { [string]$inp.cwd } else { (Get-Location).Path }
@@ -28,6 +28,9 @@ if (-not $tp -or -not (Test-Path -LiteralPath $tp)) { exit 0 }
 $wsKey = Get-NormalPath $ws.Path
 $libKey = Get-NormalPath ([string]$ws.Config.library)
 $logKey = Get-NormalPath (Join-Path $ws.Path 'log.md')
+# The private wiki (state.md, its log.md, memories) is where the nudge sends
+# Claude after logging: editing it is bookkeeping, not new work.
+$wikiKey = Get-NormalPath $(if ($ws.Config.privateWiki) { [string]$ws.Config.privateWiki } else { Join-Path $ws.Path 'Wiki' })
 $editTools = @('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
 $shellTools = @('Bash', 'PowerShell')
 # What a shell command does cannot be read reliably from its text, so the rule
@@ -89,6 +92,7 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
             $p = Get-NormalPath ([string]$c.input.file_path)
             if (-not $p) { continue }
             if ($p -eq $logKey) { if ($c.id) { $pendingLog[[string]$c.id] = $k } }
+            elseif ($wikiKey -and ($p -eq $wikiKey -or $p.StartsWith($wikiKey + '\'))) { continue }
             elseif (($p.StartsWith($wsKey + '\') -and -not $p.EndsWith('\tasks.md')) -or ($libKey -and $p.StartsWith($libKey + '\'))) { $lastWork = $k }
         } elseif ($shellTools -contains $tool) {
             # This is a HandsUp chat: any shell command that is not plainly
