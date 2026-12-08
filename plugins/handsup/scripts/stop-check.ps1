@@ -44,10 +44,11 @@ $readOnly = @('get-content', 'gc', 'cat', 'type', 'get-childitem', 'gci', 'ls', 
 function Test-ReadOnly([string]$cmd) {
     # True only when every segment starts with a read-only command and no output
     # goes to a file. Subexpressions and script blocks hide what runs: not read-only.
-    $c = $cmd.ToLowerInvariant() -replace '2>\s*&1', '' -replace '2>\s*(\$null|/dev/null)', '' -replace '>\s*\$null', ''
     # Any parenthesis (a PowerShell sub-command such as Write-Output (Set-Content ...)
-    # or Bash process substitution <( )), redirection, script block or backtick
-    # can run something else: not read-only.
+    # or Bash process substitution <( )), any redirection (even 2>$null: telling a
+    # harmless one from a real file target by text is what kept failing), script
+    # block or backtick can run or write something else: not read-only.
+    $c = $cmd.ToLowerInvariant()
     if ($c -match '[<>(){}`]') { return $false }
     foreach ($seg in ($c -split '&&|\|\||[;|\r\n]')) {
         $s = $seg.Trim() -replace '^\$[a-z_][a-z0-9_]*\s*=\s*', ''
