@@ -18,6 +18,20 @@ function Read-HandsUpJson([string]$file) {
     try { return Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
 }
 
+function Get-HandsUpSetting($cfg, [string]$name, $default) {
+    # One setting from handsup.json's "settings" block, or $default when the block
+    # or the setting is missing (workspaces set up before settings existed).
+    # Changed with /handsup:settings. Known settings and their defaults:
+    #   autoStart  "greet" | "quiet" | "off"  (default "greet")
+    #   autoLog    true | false                (default true)
+    #   changedFilesDays  0-30, 0 = off        (default 7)
+    if ($cfg -and $cfg.settings -and ($cfg.settings.PSObject.Properties.Name -contains $name)) {
+        $v = $cfg.settings.$name
+        if ($null -ne $v) { return $v }
+    }
+    return $default
+}
+
 function Find-HandsUpWorkspace([string]$cwd) {
     $c = Get-NormalPath $cwd
     if (-not $c) { return $null }

@@ -17,6 +17,8 @@ if (-not $inp -or $inp.stop_hook_active) { exit 0 }
 $cwd = if ($inp.cwd) { [string]$inp.cwd } else { (Get-Location).Path }
 $ws = Find-HandsUpWorkspace $cwd
 if (-not $ws) { exit 0 }
+# Setting autoLog (handsup.json "settings", changed with /handsup:settings): false = no check.
+if ((Get-HandsUpSetting $ws.Config 'autoLog' $true) -eq $false) { exit 0 }
 
 $tp = [string]$inp.transcript_path
 if (-not $tp -or -not (Test-Path -LiteralPath $tp)) { exit 0 }
