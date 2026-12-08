@@ -1,0 +1,14 @@
+{
+  "name": "ross",
+  "owner": { "name": "Riven Online Software Services" },
+  "metadata": {
+    "description": "ROSS plugins for Claude Code. Setup steps and skills only: no client data, looks or rules live here."
+  },
+  "plugins": [
+    {
+      "name": "handsup",
+      "source": "./plugins/handsup",
+      "description": "HandsUp workspace for community scheme staff: set up a Claude Code Project over the scheme's synced SharePoint, draft letters on the scheme's letterhead citing its rules, and keep a simple log and task list."
+    }
+  ]
+}
