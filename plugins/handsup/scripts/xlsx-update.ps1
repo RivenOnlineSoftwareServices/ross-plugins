@@ -1,0 +1,110 @@
+<#
+.SYNOPSIS
+  Changes ONE cell in the scheme's register: the row is found by its key (erf), the column by its header.
+
+.DESCRIPTION
+  Purpose: keep the resident register up to date from HandsUp, after the person has approved the exact
+  change. Uses Microsoft Excel itself (so formatting, formulas and tables are kept), changes one cell and
+  saves. SharePoint/OneDrive version history holds every earlier version.
+
+  Safety:
+  - Refuses if the workbook opens read-only (someone else has it open, or it is locked).
+  - Refuses unless exactly one row has the key and exactly one column has the header.
+  - Refuses if the cell's current value is not the one the person saw (-Expect), so a change made by
+    someone else in the meantime is never overwritten.
+  - Refuses to write into a formula cell.
+  - Prints the old and new value; nothing else is printed or logged.
+
+.PARAMETER Path
+  The .xlsx register.
+.PARAMETER Key
+  The row's key, e.g. the erf number (exact match in the key column).
+.PARAMETER KeyHeader
+  The key column's header (default "Erf").
+.PARAMETER Column
+  The header of the column to change, e.g. "Email". If several columns share that header, use -ColumnNumber.
+.PARAMETER ColumnNumber
+  The column number (A=1) instead of -Column.
+.PARAMETER Expect
+  The value the cell holds now, as shown to the person (use '' for an empty cell).
+.PARAMETER Value
+  The new value.
+#>
+param(
+  [Parameter(Mandatory = $true)][string]$Path,
+  [Parameter(Mandatory = $true)][string]$Key,
+  [string]$KeyHeader = 'Erf',
+  [string]$Column,
+  [int]$ColumnNumber = 0,
+  [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Expect,
+  [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Value
+)
+$ErrorActionPreference = 'Stop'
+if (-not $Column -and $ColumnNumber -le 0) { throw 'Give -Column (header text) or -ColumnNumber.' }
+$full = (Resolve-Path -LiteralPath $Path).Path
+
+$xl = $null; $wb = $null
+try {
+  $xl = New-Object -ComObject Excel.Application
+  $xl.Visible = $false
+  $xl.DisplayAlerts = $false
+  # UpdateLinks = 0 (never), ReadOnly = false.
+  $wb = $xl.Workbooks.Open($full, 0, $false)
+  if ($wb.ReadOnly) { throw 'The register is open by someone else or locked, so it opened read-only. Nothing was changed; try again when it is closed.' }
+
+  # Find the sheet, header row and key column: the header is the widest all-text row in the first 10.
+  $found = $null
+  foreach ($ws in $wb.Worksheets) {
+    $used = $ws.UsedRange
+    $r0 = $used.Row; $c0 = $used.Column
+    $rows = $used.Rows.Count; $cols = $used.Columns.Count
+    if ($rows -lt 2) { continue }
+    $best = -1; $bestCount = 0
+    for ($r = $r0; $r -lt $r0 + [Math]::Min(10, $rows); $r++) {
+      $n = 0; $allText = $true
+      for ($c = $c0; $c -lt $c0 + $cols; $c++) {
+        $t = [string]$ws.Cells.Item($r, $c).Text
+        if ($t.Trim() -ne '') { $n++; if ($t.Trim() -match '^[0-9.,-]+$') { $allText = $false } }
+      }
+      if ($allText -and $n -gt $bestCount) { $bestCount = $n; $best = $r }
+    }
+    if ($best -lt 0) { continue }
+    $headers = @{}
+    for ($c = $c0; $c -lt $c0 + $cols; $c++) { $headers[$c] = ([string]$ws.Cells.Item($best, $c).Text).Trim() }
+    $keyCols = @($headers.Keys | Where-Object { $headers[$_] -ieq $KeyHeader })
+    if ($keyCols.Count -ne 1) { continue }
+    $found = @{ ws = $ws; header = $best; headers = $headers; keyCol = $keyCols[0]; last = $r0 + $rows - 1 }
+    break
+  }
+  if ($null -eq $found) { throw "No sheet has exactly one column headed '$KeyHeader'." }
+  $ws = $found.ws
+
+  # The target column.
+  if ($ColumnNumber -gt 0) { $col = $ColumnNumber }
+  else {
+    $cands = @($found.headers.Keys | Where-Object { $found.headers[$_] -ieq $Column.Trim() } | Sort-Object)
+    if ($cands.Count -eq 0) { throw "No column headed '$Column'." }
+    if ($cands.Count -gt 1) { throw "Several columns are headed '$Column' (numbers $($cands -join ', ')); use -ColumnNumber with the right one." }
+    $col = $cands[0]
+  }
+  if ($col -eq $found.keyCol) { throw 'The key column itself is not changed here.' }
+
+  # The row: exactly one with this key.
+  $hits = @()
+  for ($r = $found.header + 1; $r -le $found.last; $r++) {
+    if (([string]$ws.Cells.Item($r, $found.keyCol).Text).Trim() -eq $Key.Trim()) { $hits += $r }
+  }
+  if ($hits.Count -ne 1) { throw "Found $($hits.Count) rows with $KeyHeader '$Key'; exactly one is needed. Nothing was changed." }
+  $cell = $ws.Cells.Item($hits[0], $col)
+  if ($cell.HasFormula) { throw 'That cell holds a formula; it is not changed here.' }
+  $old = [string]$cell.Text
+  if ($old.Trim() -ne $Expect.Trim()) { throw "The cell now holds '$old', not the expected '$Expect' (someone may have changed it). Nothing was changed." }
+
+  # Write as text when the value is not a plain number, so phone numbers keep leading zeros.
+  if ($Value -match '^[0-9]+(\.[0-9]+)?$' -and $Value -notmatch '^0[0-9]') { $cell.Value2 = [double]$Value } else { $cell.NumberFormat = '@'; $cell.Value2 = $Value }
+  $wb.Save()
+  Write-Output "Changed: sheet '$($ws.Name)', $KeyHeader $Key, column '$($found.headers[$col])': '$old' -> '$Value'"
+} finally {
+  if ($null -ne $wb) { try { $wb.Close($false) } catch { }; try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($wb) } catch { } }
+  if ($null -ne $xl) { try { $xl.Quit() } catch { }; try { [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($xl) } catch { } }
+}
