@@ -84,9 +84,10 @@ try {
 
   $isNumber = $Find.Trim() -match '^[0-9]+$'
   $needle = $Find.Trim().ToLowerInvariant()
-  $printed = 0
+  # Output is collected and printed only at the end, after EVERY sheet's headers were checked, so an
+  # ambiguous sheet refuses the whole search before any resident row is shown.
+  $printed = 0; $out = New-Object System.Collections.ArrayList; $truncated = $false
   foreach ($sheet in $wb.SelectNodes('/s:workbook/s:sheets/s:sheet', $wns)) {
-    if ($printed -ge $Max) { break }
     $rid = $sheet.GetAttribute('id', $R)
     $t = $target[$rid]
     if (-not $t) { continue }
@@ -134,7 +135,7 @@ try {
     if ($isNumber -and $keyCols.Count -eq 0) { continue }
     $shown = $false
     # Pass 2: rows below the header that contain the term.
-    for ($i = $hi + 1; $i -lt $rows.Count; $i++) {
+    for ($i = $hi + 1; $i -lt $rows.Count -and -not $truncated; $i++) {
       $cells = $rows[$i]
       $hit = $false
       if ($isNumber) {
@@ -145,17 +146,19 @@ try {
         }
       }
       if (-not $hit) { continue }
-      if (-not $shown) { Write-Output "Sheet: $($sheet.GetAttribute('name'))"; $shown = $true }
+      if ($printed -ge $Max) { $truncated = $true; break }
+      if (-not $shown) { [void]$out.Add("Sheet: $($sheet.GetAttribute('name'))"); $shown = $true }
       $pairs = foreach ($k in ($cells.Keys | Sort-Object)) {
         $h = if ($header.ContainsKey($k)) { ([string]$header[$k]).Trim() } else { "Column $k" }
         if ($group.ContainsKey($k) -and $group[$k] -and -not $h.StartsWith($group[$k], [System.StringComparison]::OrdinalIgnoreCase)) { $h = "$($group[$k]) $h" }
         "${h}: $($cells[$k])"
       }
-      Write-Output ('- ' + ($pairs -join ' | '))
+      [void]$out.Add('- ' + ($pairs -join ' | '))
       $printed++
-      if ($printed -ge $Max) { Write-Output "(stopped at $Max rows; search for something more specific)"; break }
     }
   }
+  $out | ForEach-Object { Write-Output $_ }
+  if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown. Search for something more specific before relying on this list.)" }
   if ($printed -eq 0) {
     if ($isNumber) { Write-Output "No row has $KeyHeader '$Find' (only sheets with exactly one '$KeyHeader' column are searched for numbers)." }
     else { Write-Output "No row contains '$Find'." }
