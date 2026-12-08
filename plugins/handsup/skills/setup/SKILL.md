@@ -26,8 +26,10 @@ Get-ChildItem -LiteralPath $env:USERPROFILE -Directory | ForEach-Object { Get-Ch
 ```
 Offer them, plus "Another folder" (they type or paste the path). Check the chosen folder exists and can be listed. If none was found, say the automatic search found none and ask for the path; only suggest syncing if they say the files are not on this laptop.
 
+Many schemes keep their files one level down (for example `Documents\General`). List the chosen folder's subfolders and ask in one pop-up whether the scheme's files are at the top or in one of them; use the folder they pick as the library from here on. If a folder's name or the person says it is old, a copy or no longer syncing (for example "OLD", "copy", "backup"), do not use it: say so and ask for the current one.
+
 ## 3. Find the letterhead and the rules
-Search the chosen library (depth up to 4), leaving out folders named `_Archived Items` or `Archive`:
+Search the chosen library (depth up to 4), leaving out every folder whose name contains "archive" in any case (for example `Archive`, `_Archive`, `_Archived Items`) and everything inside it:
 - letterhead: `*letterhead*.docx`
 - rules: .pdf and .docx whose names contain Rules, Handbook, Conduct, Architectural, Design Rules, Resolution, MOI or Policy.
 
@@ -36,7 +38,7 @@ Ask which letterhead to use and which rules documents are **in force** (multi-se
 ## 4. Build the workspace
 Folder: `%USERPROFILE%\HandsUp\<short name>\`; the short name must be 1 to 20 letters, digits or dashes. If `CLAUDE.md` has broken markers (one, or out of order), stop and tell the person. Write `handsup.json` last; if a run fails, say which step and that the previous setup is still in use.
 
-1. Create `notes\`, `letters\` and `rules\` if missing. Never change existing files in `notes\` or `letters\`. Shared wiki: create `<library>\<short name> Wiki\` if missing, with `index.md` from `${CLAUDE_PLUGIN_ROOT}\templates\wiki-index.md` and `Log.md` (`# Log`, `- <date>: wiki started.`), names filled in; never change existing wiki files. In the `CLAUDE.md` block, after "How to work here", add `${CLAUDE_PLUGIN_ROOT}\templates\wiki-claude.md` with the names and wiki path filled in.
+1. Create `notes\`, `letters\` and `rules\` if missing. Never change existing files in `notes\` or `letters\`. Shared wiki: create `<library>\<short name> Wiki\` if missing, with `index.md` from `${CLAUDE_PLUGIN_ROOT}\templates\wiki-index.md` and `Log.md` (`# Log`, `- <date>: wiki started.`), names filled in. Also create each of these only if missing, so the start page's links work: `People.md` (`# People`, then `Who does what for <full name>: roles and work contact details only.`), `Procedures.md` (`# Procedures`, then `How things are done at <full name>.`) and `Decisions.md` (`# Decisions`, then `Board decisions and where each is recorded.`). Never change existing wiki files without the person's yes to the exact change. In the `CLAUDE.md` block, after "How to work here", add `${CLAUDE_PLUGIN_ROOT}\templates\wiki-claude.md` with the names and wiki path filled in.
 2. For each rules .docx, make the plugin's own search copy in `rules\`. If the old `handsup.json` lists a copy for that same .docx, reuse that name and add `-Replace`; otherwise choose a new name `<nn>-<safe title>.md` that does not exist yet, without `-Replace`:
 `powershell -NoProfile -ExecutionPolicy Bypass -File '${CLAUDE_PLUGIN_ROOT}\scripts\docx-to-text.ps1' -Path '<docx>' -Out '<workspace>\rules\<name>.md'`
 A PDF-only document gets no copy: Claude reads PDFs directly.
