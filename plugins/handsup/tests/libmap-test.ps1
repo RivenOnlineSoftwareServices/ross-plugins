@@ -41,6 +41,9 @@ function Scan([string]$lib) {
 $lib = Join-Path $Root 'lib'; $outside = Join-Path $Root 'outside'
 New-Item -ItemType Directory -Force (Join-Path $lib 'A\b2\c3\d4'), (Join-Path $lib 'A\.hid\B'), (Join-Path $lib 'Old Archive\x'), (Join-Path $outside 'secret-folder') | Out-Null
 Set-Content (Join-Path $lib 'A\Smith ID 8001015009087.pdf') 'x'
+# File names whose "extension" is really part of the name.
+Set-Content (Join-Path $lib 'A\Notice to Mr. Jones') 'x'
+Set-Content (Join-Path $lib 'A\.Unit12_Brown') 'x'
 attrib +h (Join-Path $lib 'A\.hid') | Out-Null
 cmd /c mklink /J (Join-Path $lib 'A\jx') $outside | Out-Null
 
@@ -51,6 +54,8 @@ Check 'INCOMPLETE line for the link' ($o -match 'INCOMPLETE: 1 folder link')
 Check 'DEEPER line for level 4' ($o -match 'DEEPER: 1 folder')
 Check 'archive not looked into' ($o -match 'archive, not looked into' -and $o -notmatch 'Old Archive\\x')
 Check 'no file name in the output' ($o -notmatch 'Smith' -and $o -notmatch '8001015009087')
+Check 'no part of a file name as a type' ($o -notmatch 'Jones' -and $o -notmatch 'Unit12' -and $o -notmatch 'Brown' -and $o -match 'other 2')
+Check 'folder names sit between the markers' ($o -match '(?s)BEGIN FOLDER NAMES.*\bA\b.*END FOLDER NAMES')
 
 # A library that is itself a link, or sits under a linked folder, is refused.
 cmd /c mklink /J (Join-Path $Root 'rootlink') $lib | Out-Null
