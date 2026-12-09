@@ -226,6 +226,96 @@ function Find-HandsUpMatches([string]$cwd) {
     return $found
 }
 
+function Get-SubstMap {
+    # The drives made with subst in this logon session, as a map: drive letter -> the canonical key of
+    # the folder it stands for (a subst target such as "UNC\server\share" becomes "\\server\share").
+    # Read once per run from subst.exe. $null when it cannot be read: callers then fail closed.
+    if ($script:HandsUpSubst -is [hashtable]) { return $script:HandsUpSubst }
+    if ($script:HandsUpSubst -eq 'unknown') { return $null }
+    $map = @{}
+    try {
+        $exe = Join-Path $env:SystemRoot 'System32\subst.exe'
+        if (-not (Test-Path -LiteralPath $exe)) { throw 'no subst.exe' }
+        $out = @(& $exe 2>$null)
+        if ($LASTEXITCODE -ne 0) { throw 'subst failed' }
+        foreach ($l in $out) {
+            if ([string]$l -match '^([A-Za-z]):\\: => (.+)$') {
+                $t = $Matches[2].Trim()
+                if ($t.StartsWith('UNC\')) { $t = '\' + $t.Substring(3) }
+                $map[$Matches[1].ToLowerInvariant()] = Get-NormalPath $t ''
+            }
+        }
+    } catch { $script:HandsUpSubst = 'unknown'; return $null }
+    $script:HandsUpSubst = $map
+    return $map
+}
+
+function Resolve-SubstKey([string]$key) {
+    # A canonical key on a subst drive, rewritten to the folder the drive stands for (at most a few
+    # levels, in case one subst drive points into another). Other keys are returned unchanged.
+    $map = Get-SubstMap
+    if (-not $map) { return $key }
+    for ($i = 0; $i -lt 5; $i++) {
+        if ($key -notmatch '^([a-z]):(\\|$)') { break }
+        $t = $map[$Matches[1]]
+        if (-not $t -or $t.StartsWith('?')) { break }
+        $key = $t + $key.Substring(2)
+    }
+    return $key
+}
+
+function Test-PlainPath([string]$file) {
+    # True only when a canonical key names a file that is provably reached WITHOUT an alias: it sits on a
+    # local fixed drive (not a network, mapped or removable drive, not a UNC path), that drive is not a
+    # subst drive, and neither the file nor ANY folder above it, up to the drive root, is a link (a
+    # junction, symbolic link or mount point: a reparse point). A bookkeeping exemption is given only to
+    # such a file, so no alias can make library work look like bookkeeping (Codex PR #8 rounds 1 and 2).
+    # A path that does not exist yet has no link. Anything that cannot be checked is not plain.
+    if ($file -notmatch '^([a-z]):\\') { return $false }
+    $letter = $Matches[1]
+    try { if ((New-Object IO.DriveInfo ($letter + ':')).DriveType -ne [IO.DriveType]::Fixed) { return $false } } catch { return $false }
+    $map = Get-SubstMap
+    if ($null -eq $map -or $map.ContainsKey($letter)) { return $false }
+    $d = $file.TrimEnd('\')
+    while ($d.Length -gt 2) {
+        try {
+            if ([IO.File]::Exists($d) -or [IO.Directory]::Exists($d)) {
+                if (([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+            }
+        } catch { return $false }
+        $up = [IO.Path]::GetDirectoryName($d)
+        if (-not $up) { break }
+        $d = $up.TrimEnd('\')
+    }
+    return $true
+}
+
+function Test-LocalShare([string]$key) {
+    # True when a canonical library key reaches THIS computer through a network share: a UNC path or a
+    # mapped network drive whose server is this computer (localhost, a loopback address, ".", this
+    # computer's name or one of its addresses), or a mapped drive whose target cannot be read. Such a
+    # library can be the same folder as the plain local workspace or wiki without any link, so the
+    # setting is refused (Codex PR #8 round 2: an alias the path text cannot show).
+    $unc = $null
+    if ($key.StartsWith('\\')) { $unc = $key }
+    elseif ($key -match '^([a-z]):') {
+        $letter = $Matches[1]
+        try { if ((New-Object IO.DriveInfo ($letter + ':')).DriveType -ne [IO.DriveType]::Network) { return $false } } catch { return $true }
+        try {
+            foreach ($l in @(& (Join-Path $env:SystemRoot 'System32\net.exe') use 2>$null)) {
+                if ([string]$l -match ('(^|\s)' + $letter + ':\s+(\\\\\S+)')) { $unc = $Matches[2].ToLowerInvariant() }
+            }
+        } catch { }
+        if (-not $unc) { return $true }
+    } else { return $false }
+    $server = ($unc.Substring(2) -split '\\')[0]
+    $me = ([string]$env:COMPUTERNAME).ToLowerInvariant()
+    if (@('localhost', '.', '?', '::1', '[::1]', '0:0:0:0:0:0:0:1', $me) -contains $server) { return $true }
+    if ($server -like '127.*' -or ($me -and $server -like ($me + '.*'))) { return $true }
+    try { foreach ($a in [Net.Dns]::GetHostAddresses($env:COMPUTERNAME)) { if ($a.ToString().ToLowerInvariant() -eq $server) { return $true } } } catch { }
+    return $false
+}
+
 function Find-HandsUpWorkspace([string]$cwd) {
     # The one workspace for this folder, or $null when there is none OR when more
     # than one matches (never silently choose: use Find-HandsUpMatches to tell).

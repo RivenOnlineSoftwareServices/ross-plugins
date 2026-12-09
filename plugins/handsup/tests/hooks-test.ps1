@@ -97,6 +97,9 @@ function Transcript($calls, $fileName = 't.jsonl') {
             $why = if ($c.note -eq 'other') { 'Turn-end BLOCKED - something else' } else { 'HandsUp stop-check: you changed files ...' }
             $cmd = 'powershell stop-check.ps1'
             if ($c.note -eq 'quote') { $cmd = 'bash other-gate.sh'; $why = 'refused; the last block said "HandsUp stop-check: you changed files"' }
+            # note = 'suffix' is another hook whose script name only ENDS in stop-check.ps1; 'full' is the real command.
+            if ($c.note -eq 'suffix') { $cmd = 'powershell -File "C:/hooks/other-stop-check.ps1"' }
+            if ($c.note -eq 'full') { $cmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/plugins/handsup/scripts/stop-check.ps1"' }
             $lines.Add((@{ type = 'user'; isMeta = $true; message = @{ role = 'user'; content = "Stop hook feedback:`n[$cmd]: $why" } } | ConvertTo-Json -Depth 8 -Compress))
         } elseif ($c.type -eq 'tool_result') {
             if ($batch.Count) { $lines.Add((@{ type = 'assistant'; message = @{ content = $batch } } | ConvertTo-Json -Depth 8 -Compress)); $batch = @() }
@@ -570,12 +573,8 @@ $env:HANDSUP_TEST_BUDGET_MS = '1'
 Check 'out of time, no block yet this stop: one nudge, even with no work read' ((Stop-Run @($prompt1) @{}) -match 'block')
 Check 'out of time in the continuation after a block: passes (never loops)' (-not (Stop-Run @($prompt1, $letter, $blockNote) @{} $null $true).Trim())
 Remove-Item Env:HANDSUP_TEST_BUDGET_MS
-$env:HANDSUP_TEST_BUDGET_MS = '99999999'
-Check 'a large test budget cannot raise the limit (a normal run still passes)' (-not (Stop-Run @($prompt1, $read) @{}).Trim())
-Remove-Item Env:HANDSUP_TEST_BUDGET_MS
 $okLines = Lines @($prompt1) 'p1.jsonl'
 Check 'a line that is not JSON before the end makes the transcript unreadable: one nudge' ((Run-Lines (@('{"type":"assistant","message":{broken') + $okLines) 'bad1.jsonl') -match 'block')
-Check 'a half-written LAST line is tolerated (no work: passes)' (-not (Run-Lines ($okLines + '{"type":"assistant","mess') 'bad2.jsonl').Trim())
 Check 'another hook''s feedback that quotes this hook''s token is not counted as a block (blocks)' ((Stop-Run @($prompt1, $letter, @{ type = 'block_note'; note = 'quote' }, @{ type = 'block_note'; note = 'quote' }) @{}) -match 'block')
 # A private wiki that is a link (junction) into the library: its "bookkeeping" files are library work.
 $jLib = Join-Path $lib 'wiki-data'; New-Item -ItemType Directory -Force -Path (Join-Path $jLib 'memory') | Out-Null
@@ -602,6 +601,74 @@ Check 'a path starting with three backslashes is not logging (blocks)' ((Stop-Ru
 # Item 7: the forward-slash cwd is really recognised (unlogged relative work blocks there).
 $tf2 = Transcript @($prompt1, (PathCall 'letters\b.docx' 'G5')) 'fwd2.jsonl'
 Check 'a forward-slash hook cwd: unlogged relative work blocks (the workspace is recognised)' ((Run-Hook 'stop-check.ps1' (@{ cwd = $wsFwd; transcript_path = $tf2; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
+# Codex PR #8 round 2.
+. (Join-Path $Scripts 'handsup-find.ps1')
+# P1: a link ABOVE an exemption root. The wiki setting names a folder under a junction into the library.
+$aliasRoot = Join-Path $Root 'alias'; $aliasTarget = Join-Path $lib 'aliased'
+New-Item -ItemType Directory -Force -Path (Join-Path $aliasTarget 'wiki\memory') | Out-Null
+if (-not (Test-Path -LiteralPath $aliasRoot)) { New-Item -ItemType Junction -Path $aliasRoot -Target $aliasTarget | Out-Null }
+Check 'fixture: the folder above the wiki is a junction' ([bool]((Get-Item -LiteralPath $aliasRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint))
+$aliasWiki = Join-Path $aliasRoot 'wiki'
+Check 'a wiki bookkeeping file under a junction ABOVE the wiki folder is work (blocks)' ((Stop-Run @($prompt1, (PathCall (Join-Path $aliasWiki 'memory\notes.md') 'J1')) @{} $aliasWiki) -match 'block')
+Check 'a wiki state.md under a junction ABOVE the wiki folder is work (blocks)' ((Stop-Run @($prompt1, (PathCall (Join-Path $aliasWiki 'state.md') 'J2')) @{} $aliasWiki) -match 'block')
+# The same check guards every exemption (the workspace log.md and tasks.md, the request file): one function.
+$script:HandsUpSubst = $null
+Check 'Test-PlainPath: a file in the plain workspace is plain' (Test-PlainPath (Get-NormalPath (Join-Path $ws 'tasks.md') ''))
+Check 'Test-PlainPath: a file under a junction two folders up is not plain' (-not (Test-PlainPath (Get-NormalPath (Join-Path $aliasRoot 'wiki\memory\x.md') '')))
+Check 'Test-PlainPath: a file whose own folder is a junction is not plain' (-not (Test-PlainPath (Get-NormalPath (Join-Path $jWiki 'memory\x.md') '')))
+Check 'Test-PlainPath: a UNC path (also the loopback share of a local drive) is not plain' (-not (Test-PlainPath (Get-NormalPath ('\\localhost\c$\x\log.md') '')))
+# P1: a wiki setting that names a loopback share of the library folder.
+$uncLib = '\\localhost\' + $lib.Substring(0, 1) + '$' + $lib.Substring(2)
+Check 'a wiki setting on a loopback share of the library: its bookkeeping file is work (blocks)' ((Stop-Run @($prompt1, (PathCall ($uncLib + '\wiki-data\memory\notes.md') 'U1')) @{} ($uncLib + '\wiki-data')) -match 'block')
+# P1: a subst drive, as the WIKI setting and as the LIBRARY setting.
+$free = @([char[]]'QRSTUVWXYZ' | Where-Object { -not (Test-Path -LiteralPath ($_ + ':\')) })
+if ($free.Count -gt 0) {
+    $sd = [string]$free[-1] + ':'
+    & subst.exe $sd $lib | Out-Null
+    try {
+        Check "fixture: $sd is a subst drive for the library" (Test-Path -LiteralPath ($sd + '\01 Admin'))
+        $script:HandsUpSubst = $null
+        Check 'Test-PlainPath: a file on a subst drive is not plain' (-not (Test-PlainPath (Get-NormalPath ($sd + '\wiki-data\memory\x.md') '')))
+        Check 'Resolve-SubstKey: a subst key resolves to the library folder' ((Resolve-SubstKey (Get-NormalPath ($sd + '\x') '')) -eq (Get-NormalPath (Join-Path $lib 'x') ''))
+        Check 'a wiki setting on a subst drive into the library: its bookkeeping file is work (blocks)' ((Stop-Run @($prompt1, (PathCall ($sd + '\wiki-data\memory\notes.md') 'D1')) @{} ($sd + '\wiki-data')) -match 'block')
+        Write-Cfg @{} ($sd + '\') (Join-Path $lib 'wiki-data')
+        $tsd = Transcript @($prompt1, (PathCall (Join-Path $lib 'wiki-data\memory\notes.md') 'D2')) 'd2.jsonl'
+        Check 'a library setting on a subst drive: a "bookkeeping" file in the real library folder is work (blocks)' ((Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tsd; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
+    } finally { & subst.exe $sd /D | Out-Null; Write-Cfg @{} $lib }
+} else { Check 'a free drive letter for the subst test' $false }
+# P1: a LIBRARY that reaches this computer through a share can be the plain local wiki or workspace: refused.
+Check 'Test-LocalShare: the loopback share of a local drive is this computer' (Test-LocalShare (Get-NormalPath '\\localhost\c$\shared\lib' ''))
+Check 'Test-LocalShare: this computer''s own name is this computer' (Test-LocalShare (Get-NormalPath ('\\' + $env:COMPUTERNAME + '\share\lib') ''))
+Check 'Test-LocalShare: another server is not' (-not (Test-LocalShare (Get-NormalPath '\\files-elsewhere\share\lib' '')))
+Check 'Test-LocalShare: a local folder is not a share' (-not (Test-LocalShare (Get-NormalPath $lib '')))
+Check 'a library setting on a loopback share: an edit gets the broken-setting nudge' ((Stop-RunLib @($prompt1, (PathCall (Join-Path $ws 'Wiki\memory\notes.md') 'U2')) $uncLib) -match 'not a full folder path')
+Write-Cfg @{} $lib
+
+# P2: a last line that is not JSON is unreadable too: one nudge, whatever came before it.
+$cut = '{"type":"assistant","mess'
+Check 'a half-written LAST line, with no work read: one nudge' ((Run-Lines ($okLines + $cut) 'bad2.jsonl') -match 'block')
+Check 'a half-written LAST line after unlogged work: one nudge' ((Run-Lines ((Lines @($prompt1, $letter) 'bad3a.jsonl') + $cut) 'bad3.jsonl') -match 'block')
+Check 'a half-written LAST line after two blocks (maybe a new prompt cut short): one nudge' ((Run-Lines ($two + '{"type":"user","message":{"role":"us') 'bad4.jsonl') -match 'block')
+$tb5 = Join-Path $Root 'bad5.jsonl'; Set-Content $tb5 ($two + $cut) -Encoding UTF8
+Check 'a half-written LAST line in the continuation after a block: passes (never loops)' (-not (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tb5; stop_hook_active = $true } | ConvertTo-Json -Compress)).Out.Trim())
+# P2: only a command whose script is stop-check.ps1 itself counts as this hook's feedback.
+Check 'feedback from other-stop-check.ps1 holding this hook''s text is not counted (blocks)' ((Stop-Run @($prompt1, $letter, @{ type = 'block_note'; note = 'suffix' }, @{ type = 'block_note'; note = 'suffix' }) @{}) -match 'block')
+Check 'feedback from the real hook command (quoted full path) is counted (two blocks: passes)' (-not (Stop-Run @($prompt1, $letter, @{ type = 'block_note'; note = 'full' }, @{ type = 'block_note'; note = 'full' }) @{}).Trim())
+# P1: the hard deadline. The hook is held (test seam) past a lowered deadline: the watchdog answers once and ends it.
+$env:HANDSUP_TEST_DEADLINE_MS = '2500'; $env:HANDSUP_TEST_STALL_MS = '8000'
+$rw = Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = (Transcript @($prompt1) 'w1.jsonl'); stop_hook_active = $false } | ConvertTo-Json -Compress)
+Check ("deadline: the watchdog gives one nudge and ends the hook ({0:N1} s, under 6)" -f $rw.Secs) ($rw.Secs -lt 6 -and ([regex]::Matches($rw.Out, '"decision"')).Count -eq 1)
+$rw = Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = (Transcript @($prompt1, $letter, $blockNote) 'w2.jsonl'); stop_hook_active = $true } | ConvertTo-Json -Compress)
+Check ("deadline in the continuation after a block: ends silently ({0:N1} s, under 6)" -f $rw.Secs) ($rw.Secs -lt 6 -and -not $rw.Out.Trim())
+Remove-Item Env:HANDSUP_TEST_DEADLINE_MS
+# P3: the budget cannot be RAISED. Held past the real 8-second walk limit, a huge test budget still runs out.
+$env:HANDSUP_TEST_BUDGET_MS = '99999999'; $env:HANDSUP_TEST_STALL_MS = '8500'
+Check 'a large test budget cannot raise the 8-second limit (held 8.5 s, no work: still one nudge)' ((Stop-Run @($prompt1, $read) @{}) -match 'block')
+Remove-Item Env:HANDSUP_TEST_BUDGET_MS; Remove-Item Env:HANDSUP_TEST_STALL_MS
+# P3: a path starting with three backslashes, ALONE, is work; and it cannot be taken as the log entry.
+Check 'a path starting with three backslashes, alone, is work (blocks)' ((Stop-Run @($prompt1, (PathCall ('\\\' + 'x.docx') 'G6')) @{}) -match 'block')
+Check 'a log.md path starting with three backslashes, alone, is work (blocks)' ((Stop-Run @($prompt1, (PathCall ('\\\' + 'log.md') 'G7'), (OkFor 'G7')) @{}) -match 'block')
+
 # Codex PR #7 round 2, P3: a blank result above means "passed", never "the hook failed": Run-Hook merges stderr into
 # the output and records every nonzero exit, so say here, next to the 0.3.1 cases, that none has failed so far.
 Check "every hook run up to the 0.3.1 cases exited 0 ($($badExit -join '; '))" ($badExit.Count -eq 0)
