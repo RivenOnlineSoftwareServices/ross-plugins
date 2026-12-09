@@ -58,6 +58,8 @@ $libKey = if ($ws -and $ws.Config.library) { Get-NormalPath ([string]$ws.Config.
 $logKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'log.md') } else { '' }
 # Only the workspace's own tasks.md is exempt (a nested tasks.md is a real file).
 $tasksKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'tasks.md') } else { '' }
+# The skills' request file (Read-HandsUpRequest): writing it is part of running a read-only script.
+$requestKey = Get-NormalPath (Join-Path (Join-Path $env:USERPROFILE 'HandsUp') 'request.json') ''
 # The private wiki: only the bookkeeping files the logging step itself writes
 # (log.md, state.md, index.md, tasks.md directly in it, and anything under its
 # memory folder) are exempt from counting as work. Any other edit there (a real
@@ -133,51 +135,44 @@ function Test-ReadOnly([string]$cmd) {
 
 # Walk the transcript in order, numbering every tool call (several can sit in
 # one transcript line, so the count is per call, not per line). Remember the
-# last successful log.md edit and the last piece of work. Work is: an edit of a
-# file in the workspace or the scheme library; any shell command that is not
-# plainly read-only; or a ROSS Bridge or mail send. A chat that only answered
-# questions is not logged (there is nothing to log). A log.md edit counts only
-# once its tool result arrives without an error (a failed Edit logged nothing).
-# A user prompt starts a new turn; lines holding this hook's own block reason
-# are counted per turn.
+# last successful log.md edit and the last piece of work. Work is: an edit of any
+# file that is not one of the logging step's own bookkeeping files; any shell
+# command that is not plainly read-only; or a ROSS Bridge or mail send. A chat
+# that only answered questions is not logged (there is nothing to log). A log.md
+# edit counts only once its tool result arrives without an error (a failed Edit
+# logged nothing). A user prompt starts a new turn; this hook's own blocks are
+# counted per turn.
 #
-# Every decision is made on the PARSED record (Codex PR #7 rounds 1-4 and the Gemini
-# class sweep): its own type ("user" or "assistant", compared case-sensitively, as JSON
-# is), its content items' types, and a result's tool_use_id. Text only decides which
-# lines are worth parsing, and a line is skipped only when no spelling of it could
-# matter. JSON spells a name literally (with any spacing around the colon) or with
-# \u escapes, and a quote inside a string is always written \", so the markers below
-# match only real JSON structure, never text. A line is parsed when it:
-#   - holds a \u escape of a printable ASCII character (Claude Code never writes one;
-#     its spelling cannot be judged by text), or
-#   - holds a "type":"tool_use" marker (it may hold a call), or
-#   - holds a "type":"user" marker, unless it also holds a tool_result item marker
-#     with a tool_use_id (a prompt or hook feedback is parsed; a plain result is not), or
-#   - holds a tool_result marker while a log.md edit waits for its result, and holds
-#     that call's id (ids are letters, digits, "_" and "-": any other id is parsed).
-# What is left unparsed are result lines that answer no pending log.md edit: they can
-# be megabytes (file reads), and parsing every one could run past the hook's time limit.
+# 0.3.1 (Codex PR #7 rounds 1-5, Gemini class sweep): EVERY line is parsed, and every
+# decision is made on the parsed record: its own type ("user" or "assistant"), its
+# content items' types, and a result's tool_use_id. No text test decides anything, so
+# no JSON spelling (spacing, \u escapes, what else a record holds) can hide a prompt,
+# a call or a result. The reader is .NET's JavaScriptSerializer with no length limit
+# (ConvertFrom-Json in Windows PowerShell 5.1 refuses lines over 2 MB) and keys
+# compared case-sensitively, as JSON's are. Measured on 5.1: about 20 ms per MB of
+# transcript. If the walk still runs past $walkLimit seconds it stops and the
+# transcript is treated as unreadable: one nudge, never a silent pass.
 $k = 0; $lastLog = -1; $lastWork = -1; $turnStart = 0; $blocks = 0
 # Tool ids are case-sensitive: an ordinal dictionary, not PowerShell's case-blind hashtable.
 $pendingLog = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
+$js = $null
+try {
+    Add-Type -AssemblyName System.Web.Extensions -ErrorAction Stop
+    $js = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    $js.MaxJsonLength = [int]::MaxValue; $js.RecursionLimit = 1000
+} catch { $js = $null }   # PowerShell 7 has no System.Web.Extensions: ConvertFrom-Json there (no 2 MB limit)
+$walkLimit = 10; $clock = [Diagnostics.Stopwatch]::StartNew()
 # Opening or reading the transcript can fail even after Test-Path succeeded (a
 # lock, an access change, the file removed). That is not proof that no work
 # happened, so it is treated as work (one nudge) and never as an error exit.
 try {
 if (-not $unreadable) {
 foreach ($line in [IO.File]::ReadLines($tp)) {
-    $parse = ($line -match '\\u00[2-7][0-9A-Fa-f]') -or ($line -match '"type"\s*:\s*"tool_use"')
-    $resultMark = $line -match '"type"\s*:\s*"tool_result"'
-    if (-not $parse -and $line -match '"type"\s*:\s*"user"') {
-        $parse = -not ($resultMark -and $line -match '"tool_use_id"\s*:')
-    }
-    if (-not $parse -and $resultMark -and $pendingLog.Count -gt 0) {
-        foreach ($id in $pendingLog.Keys) {
-            if ($id -cnotmatch '^[A-Za-z0-9_-]+$' -or $line.IndexOf($id, [StringComparison]::Ordinal) -ge 0) { $parse = $true; break }
-        }
-    }
-    if (-not $parse) { continue }
-    $o = $null; try { $o = $line | ConvertFrom-Json } catch { continue }
+    if ($clock.Elapsed.TotalSeconds -gt $walkLimit) { $unreadable = $true; break }
+    if (-not $line) { continue }
+    # A line that is not JSON (a half-written last line) says nothing about work.
+    $o = $null; try { $o = if ($js) { $js.DeserializeObject($line) } else { $line | ConvertFrom-Json } } catch { continue }
+    if (-not $o) { continue }
     $mc = $o.message.content
     $items = @($mc)
     if ($o.type -ceq 'user') {
@@ -216,16 +211,21 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
         } elseif ($editTools -contains $tool) {
             # NotebookEdit names its file in notebook_path, the others in file_path.
             $p = Get-NormalPath $(if ($c.input.file_path) { [string]$c.input.file_path } else { [string]$c.input.notebook_path })
-            if (-not $p) { continue }
-            # A path that could not be resolved (Get-NormalPath's "?" key) might be anywhere: work.
-            if ($p.StartsWith('?')) { $lastWork = $k; continue }
-            # Inside the library is decided FIRST: any edit there is work, even the
-            # workspace log.md when the library is (or contains) the workspace.
-            # Only then do the log and bookkeeping exemptions apply.
-            if ($libKey -and ($p -eq $libKey -or $p.StartsWith($libKey + '\'))) { $lastWork = $k }
-            elseif ($p -eq $logKey) { if ($c.id) { $pendingLog[[string]$c.id] = $k } }
-            elseif (Test-WikiBookkeeping $p) { continue }
-            elseif (($p.StartsWith($wsKey + '\') -and $p -ne $tasksKey) -or ($wikiKey -and $p.StartsWith($wikiKey + '\'))) { $lastWork = $k }
+            # 0.3.1 simplification (Rule #28 change of approach after Codex PR #7 round 5): an edit
+            # is WORK unless its path is provably one of the logging step's own files, in plain
+            # form. The hook no longer decides where a path lands (workspace, library, elsewhere),
+            # so an alias (junction, subst or mapped drive), a short name, an unusual or missing
+            # path, or a missing library setting can only add a nudge, never hide work.
+            # Exempt, compared as canonical keys: the workspace log.md (counted as logging once
+            # its result arrives without an error), the workspace tasks.md, the private wiki's
+            # bookkeeping files, and HandsUp\request.json (the skills' request file).
+            # A log.md inside the library (library equals or contains the workspace) is not
+            # logging: that case is reported on its own below ($ws.Misconfigured).
+            if (-not $p -or $p.StartsWith('?')) { $lastWork = $k }
+            elseif ($libKey -and ($p -eq $libKey -or $p.StartsWith($libKey + '\'))) { $lastWork = $k }
+            elseif ($p -eq $logKey) { if ($c.id) { $pendingLog[[string]$c.id] = $k } else { $lastWork = $k } }
+            elseif ($p -eq $tasksKey -or $p -eq $requestKey -or (Test-WikiBookkeeping $p)) { continue }
+            else { $lastWork = $k }
         } elseif ($shellTools -contains $tool) {
             # This is a HandsUp chat: any shell command that is not plainly
             # read-only counts as work (see Test-ReadOnly).

@@ -517,7 +517,8 @@ Check 'a tool_use item in a record that is not Claude''s own (type system) is no
 # cannot key safely counts as work.
 $lp = Join-Path $ws 'log.md'
 Check 'a "\\?\" long-path form of a workspace file is work (blocks)' ((Stop-Run @($prompt1, (PathCall ('\\?\' + (Join-Path $ws 'letters\a.docx')) 'B1')) @{}) -match 'block')
-Check 'log.md in the "\\?\" form, written last, covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall ('\\?\' + $lp) 'B2'), (OkFor 'B2')) @{}).Trim())
+# Codex PR #7 round 5: an extended path keeps its own rules ("\\?\...\log.md." is another file), so it fails closed.
+Check 'log.md in the "\\?\" form is not logging (fails closed: blocks)' ((Stop-Run @($prompt1, $letter, (PathCall ('\\?\' + $lp) 'B2'), (OkFor 'B2')) @{}) -match 'block')
 Check 'log.md::$DATA (the file itself), written last, covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall ($lp + '::$DATA') 'B3'), (OkFor 'B3')) @{}).Trim())
 Check 'a named stream of a workspace file is work (blocks)' ((Stop-Run @($prompt1, (PathCall ((Join-Path $ws 'letters\a.docx') + ':notes') 'B4')) @{}) -match 'block')
 Check 'log.md with a trailing dot (Windows opens log.md), written last, covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall ($lp + '.') 'B5'), (OkFor 'B5')) @{}).Trim())
@@ -528,6 +529,27 @@ Check 'a "~\" path is work (blocks)' ((Stop-Run @($prompt1, (PathCall '~\HandsUp
 Check 'a drive-relative library setting: an edit anywhere gets the broken-setting nudge' ((Stop-RunLib @($prompt1, (PathCall 'D:\elsewhere\shared\x.docx' 'B9')) 'C:shared') -match 'not a full folder path')
 Check 'a drive-relative private wiki setting gets the broken-setting nudge' ((Stop-Run @($prompt1, $letter) @{} 'C:wiki') -match 'not a full folder path')
 Check 'a relative private wiki setting is a folder of the workspace: its state.md is bookkeeping' (-not (Stop-Run @($prompt1, (PathCall (Join-Path $ws 'Wiki2\state.md') 'B10')) @{} 'Wiki2').Trim())
+
+# Codex PR #7 round 5, after the change of approach (Rule #28 "simplify"): every line is parsed, and an edit is
+# work unless it is provably a bookkeeping file.
+Write-Cfg @{} $lib
+$metaPrompt2 = '{"type":"user","meta":{"type":"tool_result","tool_use_id":"other"},"message":{"role":"user","content":"new request"}}'
+Check 'a prompt holding a tool_result object WITH a tool_use_id outside its content, after two blocks, starts a new turn' ((Run-Lines ($two + $metaPrompt2 + $after) 's1.jsonl') -match 'block')
+Check 'an edit outside the workspace and library (an alias such as a subst drive) is work (blocks)' ((Stop-Run @($prompt1, (PathCall 'D:\Estate\letter.docx' 'S2')) @{}) -match 'block')
+Check 'with no library setting, an edit to the shared folder is still work (blocks)' ((Stop-RunLib @($prompt1, (PathCall 'D:\Shared\Scheme\letter.docx' 'S3')) '') -match 'block')
+Write-Cfg @{} $lib
+Check 'writing the skills'' request file alone is not work' (-not (Stop-Run @($prompt1, (PathCall (Join-Path $env:USERPROFILE 'HandsUp\request.json') 'S4')) @{}).Trim())
+$errOther2 = @{ type = 'tool_result'; tool_use_id = 'LC'; is_error = $true; content = 'failed' }
+Check 'tool ids are case-sensitive even when the other result does not mention the id' (-not (Stop-Run @($prompt1, $letter, (PathCall (Join-Path $ws 'log.md') 'Lc'), $errOther2, (OkFor 'Lc')) @{}).Trim())
+# A call line over 2 MB (ConvertFrom-Json in Windows PowerShell 5.1 refuses those) is still read.
+$big = @{ type = 'tool_use'; id = 'S6'; name = 'Write'; input = @{ file_path = (Join-Path $ws 'letters\big.txt'); content = ('x' * 2200000) } }
+Check 'a tool call on a line over 2 MB is work (blocks)' ((Stop-Run @($prompt1, $big) @{}) -match 'block')
+# Large results with \u escapes (Codex round 5: the 15-second limit): 30 lines of about 1 MB, then the work and its log.
+$bigRes = @(1..30 | ForEach-Object { @{ type = 'tool_result'; tool_use_id = "X$_"; content = ((('y' * 60) + '<' + "`n") * 16000) } })
+$tl = @(Lines (@($prompt1) + $bigRes + @($letter, (PathCall (Join-Path $ws 'log.md') 'S7'), (OkFor 'S7'))) 's7.jsonl' | ForEach-Object { $_.Replace('<', ([string][char]92 + 'u003c')) })
+Check 'fixture: the large results hold \u escapes' ((($tl -join '').Contains('\u003c')) -and ($tl | Measure-Object -Property Length -Sum).Sum -gt 25MB)
+$sw = [Diagnostics.Stopwatch]::StartNew(); $o7 = Run-Lines $tl 's7b.jsonl'; $secs = $sw.Elapsed.TotalSeconds
+Check ("30 MB of escaped results is read well inside the 15-second limit ({0:N1} s) and the log counts" -f $secs) ($secs -lt 10 -and -not $o7.Trim())
 # Codex PR #7 round 2, P3: a blank result above means "passed", never "the hook failed": Run-Hook merges stderr into
 # the output and records every nonzero exit, so say here, next to the 0.3.1 cases, that none has failed so far.
 Check "every hook run up to the 0.3.1 cases exited 0 ($($badExit -join '; '))" ($badExit.Count -eq 0)

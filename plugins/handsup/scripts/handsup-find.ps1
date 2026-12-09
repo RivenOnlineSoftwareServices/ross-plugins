@@ -12,8 +12,7 @@ function Get-NormalPath([string]$p, [string]$base = $script:HandsUpBase) {
     # class sweep): any form it cannot key safely without the disk gets a fail-closed key, "?"
     # followed by the text, which never equals or sits under a folder key. The Stop hook counts
     # such an edit as work, and a "?" library or wiki setting as a broken setting.
-    #   - "/" is turned to "\"; "\\?\C:\x" and "\\?\UNC\srv\sh" (also "\\.\") lose the prefix;
-    #     any other device path ("\\.\PhysicalDrive0") fails closed.
+    #   - "/" is turned to "\". Any extended or device path ("\\?\C:\x", "\\.\C:\x") fails closed.
     #   - A relative path is anchored on $base (the Stop hook passes the chat's folder for tool
     #     paths and the workspace for a private wiki setting; '' means "must already be full").
     #     "\x" takes the base's drive. "C:x" (a drive's own current folder), "~" and anything
@@ -25,9 +24,9 @@ function Get-NormalPath([string]$p, [string]$base = $script:HandsUpBase) {
     if (-not $p) { return '' }
     $q = $p.Replace('/', '\')
     $fail = '?' + $q.ToLowerInvariant()
-    if ($q -match '^\\\\[?.]\\UNC\\') { $q = '\\' + $q.Substring(8) }
-    elseif ($q -match '^\\\\[?.]\\[A-Za-z]:\\') { $q = $q.Substring(4) }
-    elseif ($q -match '^\\\\[?.]') { return $fail }
+    # Extended and device paths keep their own rules (no trailing-dot trimming, no ".."), so
+    # they cannot be reduced to ordinary paths safely (Codex PR #7 round 5): fail closed.
+    if ($q -match '^\\\\[?.]') { return $fail }
     if ($q.StartsWith('~') -or $q -match '^[A-Za-z]:(?!\\)') { return $fail }
     $b = ([string]$base).Replace('/', '\')
     if ($q -match '^\\(?!\\)') {
