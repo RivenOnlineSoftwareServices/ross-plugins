@@ -404,7 +404,7 @@ foreach ($pn in @(("p" + $dlr + "(touch pwned.txt)"), ("p" + $dlr + "(calc)"), (
     foreach ($sf in [IO.Directory]::GetFiles($scriptsDir)) { [IO.File]::Copy($sf, (Join-Path $cdir ([IO.Path]::GetFileName($sf)))) }
     foreach ($sh in $shells) {
         $Root = $prof; $reqFile = Join-Path $prof 'HandsUp\request.json'
-        $cmd = Get-Shipped 'setup' 'library-map'
+        $cmd = Launcher 'library-map'   # the launcher itself, so this check does not depend on the skill text
         Write-Req @{ script = 'library-map'; library = $lib }
         $o = Run-Command $cmd $sh
         $pwned = ([IO.File]::Exists((Join-Path $prof 'pwned.txt')) -or [IO.File]::Exists((Join-Path $savedRoot 'pwned.txt')))
