@@ -48,6 +48,9 @@ $cfg = $ws.Config
 $name = Get-OneLine ([string]$cfg.person)
 $scheme = Get-OneLine ([string]$cfg.schemeName)
 $wiki = if ($cfg.privateWiki) { [string]$cfg.privateWiki } else { Join-Path $ws.Path 'Wiki' }
+# A relative privateWiki setting belongs to the workspace, never to the folder the chat runs in
+# (Gemini PR #7 class sweep B6); the Stop hook reports a setting that cannot be placed at all.
+if ($wiki -notmatch '^([A-Za-z]:[\\/]|[\\/]{2})' -and $wiki -notmatch '^[A-Za-z]:' -and -not $wiki.StartsWith('~')) { $wiki = Join-Path $ws.Path $wiki }
 
 # Settings (handsup.json "settings", changed with /handsup:settings).
 # autoStart: greet = briefing plus a greeting in Claude's first reply; quiet =
@@ -215,17 +218,26 @@ if ($days -gt 0 -and $cfg.library -is [string] -and $cfg.library) {
     $lib = [string]$cfg.library
     # Canonical form first, so names cut from FullName line up (0.3.1, finder item 7).
     if ($lib -match '^([A-Za-z]:[\\/]|\\\\|//)') { try { $lib = [IO.Path]::GetFullPath($lib) } catch { } }
+    # Only a full path can be searched (a relative or drive-relative library would be read from
+    # whatever folder this hook happens to run in); anything else reads as "not found".
+    if ($lib -notmatch '^([A-Za-z]:\\|\\\\[^\\?.])') { $lib = '' }
     # Keep a drive root as D:\ (D: alone would mean that drive's current folder).
     if ($lib -match '^[A-Za-z]:\\?$') { $lib = $lib.Substring(0, 2) + '\' } else { $lib = $lib.TrimEnd('\') }
     $ps = [powershell]::Create()
     [void]$ps.AddScript({
         param($lib, $days)
-        if (-not (Test-Path -LiteralPath $lib)) { return 'missing' }
+        if (-not $lib -or -not (Test-Path -LiteralPath $lib)) { return 'missing' }
+        # Names are cut from each file's FullName, so the prefix is the file system's own spelling
+        # of the library, and a name that does not start with it is counted under the root
+        # (Gemini PR #7 class sweep B11).
+        $it0 = Get-Item -LiteralPath $lib -Force -ErrorAction SilentlyContinue
+        if ($it0) { $lib = $it0.FullName; if ($lib -notmatch '^[A-Za-z]:\\$') { $lib = $lib.TrimEnd('\') } }
+        $pre = if ($lib.EndsWith('\')) { $lib } else { $lib + '\' }
         $since = (Get-Date).AddDays(-$days)
         $counts = @{}; $errs = $null
         Get-ChildItem -LiteralPath $lib -Recurse -File -ErrorAction SilentlyContinue -ErrorVariable errs | ForEach-Object {
             if ($_.LastWriteTime -gt $since -and $_.Name -notlike '~$*') {
-                $rel = $_.FullName.Substring($lib.Length).TrimStart('\')
+                $rel = if ($_.FullName.StartsWith($pre, [StringComparison]::OrdinalIgnoreCase)) { $_.FullName.Substring($pre.Length) } else { $_.Name }
                 $top = if ($rel.Contains('\')) { $rel.Split('\')[0] } else { '(library root)' }
                 $counts[$top] = 1 + [int]$counts[$top]
             }

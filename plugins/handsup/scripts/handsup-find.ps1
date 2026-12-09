@@ -6,33 +6,47 @@
 # above it) that a workspace's handsup.json names as "library". Anything else returns $null, so the hooks
 # stay silent in chats that are not HandsUp work.
 
-function Get-NormalPath([string]$p) {
-    # Lower-case, no trailing backslash, forward slashes turned back: a stable key
-    # for comparing two folder paths on Windows (paths are case-insensitive here).
-    # A full path is canonicalised first ("." and ".." resolved, doubled slashes
-    # collapsed); a relative path is anchored on $script:HandsUpBase when a caller
-    # (the Stop hook) has set it, so "letters\x.docx" and "<ws>\Wiki\memory\..\..\x"
-    # compare as the files they really are (0.3.1, finder item 2).
+function Get-NormalPath([string]$p, [string]$base = $script:HandsUpBase) {
+    # A stable key for comparing paths on Windows: canonical, lower-case, no trailing backslash.
+    # One canonicaliser for every path the hooks compare (Codex PR #7 rounds 3-4 and the Gemini
+    # class sweep): any form it cannot key safely without the disk gets a fail-closed key, "?"
+    # followed by the text, which never equals or sits under a folder key. The Stop hook counts
+    # such an edit as work, and a "?" library or wiki setting as a broken setting.
+    #   - "/" is turned to "\"; "\\?\C:\x" and "\\?\UNC\srv\sh" (also "\\.\") lose the prefix;
+    #     any other device path ("\\.\PhysicalDrive0") fails closed.
+    #   - A relative path is anchored on $base (the Stop hook passes the chat's folder for tool
+    #     paths and the workspace for a private wiki setting; '' means "must already be full").
+    #     "\x" takes the base's drive. "C:x" (a drive's own current folder), "~" and anything
+    #     that cannot be anchored fail closed.
+    #   - The default stream (":$DATA", "::$DATA") is dropped; any other ":stream" fails closed.
+    #   - An 8.3 short name (SCHEME~1) cannot be matched to its long name without the disk: fails closed.
+    #   - "." and ".." are resolved, and the trailing dots and spaces Windows drops from every
+    #     name when it opens a file are dropped. Any error (a path too long) fails closed.
     if (-not $p) { return '' }
     $q = $p.Replace('/', '\')
-    try {
-        # Codex PR #7 round 3: a drive-relative path ("C:letters\x") depends on that drive's current
-        # folder, which a hook cannot know: it fails closed. A path rooted on the current drive
-        # ("\Users\x") takes the base's drive; with no drive-letter base it fails closed too.
-        if ($q -match '^[A-Za-z]:(?!\\)') { return '?' + $q.ToLowerInvariant() }
-        if ($q -match '^\\(?!\\)') {
-            $b = ([string]$script:HandsUpBase).Replace('/', '\')
-            if ($b -match '^[A-Za-z]:\\') { $q = $b.Substring(0, 2) + $q } else { return '?' + $q.ToLowerInvariant() }
-        }
-        # The base may use forward slashes too (a hook cwd of "C:/x/ws"): turned back before joining.
-        if (-not [IO.Path]::IsPathRooted($q) -and $script:HandsUpBase) { $q = [IO.Path]::Combine(([string]$script:HandsUpBase).Replace('/', '\'), $q) }
-        if ($q -match '^([A-Za-z]:\\|\\\\)') { $q = [IO.Path]::GetFullPath($q) }
-    } catch {
-        # Fails closed (Gemini PR #7 item 3): a path with "." or ".." steps that cannot be resolved
-        # (too long, a stream name) gets a key no folder key can match; the Stop hook counts it as work.
-        if ($q -match '(^|\\)\.{1,2}(\\|$)') { return '?' + $q.ToLowerInvariant() }
+    $fail = '?' + $q.ToLowerInvariant()
+    if ($q -match '^\\\\[?.]\\UNC\\') { $q = '\\' + $q.Substring(8) }
+    elseif ($q -match '^\\\\[?.]\\[A-Za-z]:\\') { $q = $q.Substring(4) }
+    elseif ($q -match '^\\\\[?.]') { return $fail }
+    if ($q.StartsWith('~') -or $q -match '^[A-Za-z]:(?!\\)') { return $fail }
+    $b = ([string]$base).Replace('/', '\')
+    if ($q -match '^\\(?!\\)') {
+        if ($b -match '^[A-Za-z]:\\') { $q = $b.Substring(0, 2) + $q } else { return $fail }
+    } elseif ($q -notmatch '^([A-Za-z]:\\|\\\\[^\\])') {
+        if ($b -match '^([A-Za-z]:\\|\\\\[^\\])') { $q = $b.TrimEnd('\') + '\' + $q } else { return $fail }
     }
-    return $q.TrimEnd('\').ToLowerInvariant()
+    $q = $q -replace '(?i)::?\$DATA$', ''
+    if ($q.IndexOf(':', 2) -ge 0) { return $fail }
+    if ($q -match '~\d+(\.[^\\.]{1,3})?(\\|$)') { return $fail }
+    try { $q = [IO.Path]::GetFullPath($q) } catch { return $fail }
+    $segs = $q.Split('\')
+    for ($i = 0; $i -lt $segs.Count; $i++) {
+        if (-not $segs[$i]) { continue }
+        $t = $segs[$i].TrimEnd('.', ' ')
+        if (-not $t) { return $fail }
+        $segs[$i] = $t
+    }
+    return ($segs -join '\').TrimEnd('\').ToLowerInvariant()
 }
 
 function Read-HandsUpJson([string]$file) {
@@ -75,8 +89,10 @@ function Test-LibraryOverlap([string]$wsPath, [string]$library) {
     # True when the scheme library equals the workspace or contains it. That is a
     # misconfiguration: every edit in the library counts as work, so the workspace
     # log.md could never count as logging. Text comparison only, no disk access.
-    $wk = Get-NormalPath $wsPath; $lk = Get-NormalPath $library
-    if (-not $wk -or -not $lk) { return $false }
+    # Both must be full paths ('' base): the answer never depends on which folder a hook runs in.
+    # A library that is not a full path is a broken setting the Stop hook reports on its own.
+    $wk = Get-NormalPath $wsPath ''; $lk = Get-NormalPath $library ''
+    if (-not $wk -or -not $lk -or $wk.StartsWith('?') -or $lk.StartsWith('?')) { return $false }
     return ($lk -eq $wk -or $wk.StartsWith($lk + '\'))
 }
 
@@ -144,8 +160,11 @@ function Read-HandsUpRequest([string]$script) {
 function Test-RequestPath([string]$p) {
     # A usable full path from a request file: non-empty, no control characters, rooted.
     if (-not $p -or $p -match '[\x00-\x1F]') { return $false }
-    # Only a full path: a drive letter (C:\..) or a network share (\\server\share).
-    return ($p -match '^[A-Za-z]:[\\/]' -or $p -match '^\\\\[^\\]+\\[^\\]+')
+    # Only a full path: a drive letter (C:\..) or a network share (\\server\share), with either
+    # slash. A device or long-path prefix (\\?\, \\.\) is refused (Gemini PR #7 class sweep B10).
+    $q = $p.Replace('/', '\')
+    if ($q -match '^\\\\[?.](\\|$)') { return $false }
+    return ($q -match '^[A-Za-z]:\\' -or $q -match '^\\\\[^\\]+\\[^\\]+')
 }
 
 function Find-HandsUpMatches([string]$cwd) {
@@ -153,18 +172,23 @@ function Find-HandsUpMatches([string]$cwd) {
     # a workspace itself is always exactly that workspace. A chat in a library (or
     # the folder above libraries) can match several workspaces: the caller must
     # not pick one silently.
-    $c = Get-NormalPath $cwd
-    if (-not $c) { return @() }
+    # The hook's folder is always a full path ('' base); one that cannot be keyed is no HandsUp chat.
+    $c = Get-NormalPath $cwd ''
+    if (-not $c -or $c.StartsWith('?')) { return @() }
 
     # 1. The chat runs in the workspace itself. Only a folder directly inside
     # %USERPROFILE%\HandsUp counts: a handsup.json anywhere else (a shared
     # library folder others can write to) is never trusted.
     $root = Join-Path $env:USERPROFILE 'HandsUp'
     $own = Join-Path $cwd 'handsup.json'
-    if ((Get-NormalPath (Split-Path -Parent $c)) -eq (Get-NormalPath $root) -and (Test-Path -LiteralPath $own)) {
+    if ((Get-NormalPath (Split-Path -Parent $c) '') -eq (Get-NormalPath $root '') -and (Test-Path -LiteralPath $own)) {
         $j = Read-HandsUpJson $own
         if ($j) {
-            $wp = $cwd.TrimEnd('\')
+            # The workspace path in canonical form (a hook cwd of "C:/x/ws/" or "...\ws\." is the same
+            # folder), keeping its spelling for messages (Gemini PR #7 class sweep B9).
+            $wp = $cwd.Replace('/', '\')
+            try { $wp = [IO.Path]::GetFullPath($wp) } catch { }
+            $wp = $wp.TrimEnd('\')
             return @([pscustomobject]@{ Path = $wp; Config = $j; InWorkspace = $true; Misconfigured = (Test-LibraryOverlap $wp ([string]$j.library)) })
         }
     }
@@ -179,17 +203,21 @@ function Find-HandsUpMatches([string]$cwd) {
             $f = Join-Path $d.FullName 'handsup.json'
             if (-not (Test-Path -LiteralPath $f)) { continue }
             $j = Read-HandsUpJson $f
-            if (-not $j -or -not ($j.library -is [string]) -or -not [IO.Path]::IsPathRooted($j.library)) { continue }
-            $lib = Get-NormalPath $j.library
-            if (-not $lib) { continue }
+            # Only a library that is a full path (no base: "C:lib", "\lib" or "lib" are broken settings).
+            if (-not $j -or -not ($j.library -is [string])) { continue }
+            $lib = Get-NormalPath $j.library ''
+            if (-not $lib -or $lib.StartsWith('?')) { continue }
             # Also the folder directly above the library (the synced organisation
             # folder, which can hold several of the scheme's libraries), but never
             # the user's home folder itself, which sits above everything.
-            $parent = Get-NormalPath ([IO.Path]::GetDirectoryName($j.library.TrimEnd('\', '/')))
+            # Taken from the canonical library key, so "...\Scheme\." or "...\sub\.." give the real
+            # folder above it (Gemini PR #7 class sweep B9).
+            $parent = ''
+            try { $parent = ([string][IO.Path]::GetDirectoryName($lib)).TrimEnd('\') } catch { }
             # A drive root (D:) or a UNC server or share root is never "the folder above
             # the library": that would claim every chat opened there.
             $rootLike = ($c -match '^[a-z]:$' -or $c -match '^\\\\[^\\]+(\\[^\\]+)?$')
-            $isParent = ($parent -and $c -eq $parent -and $c -ne (Get-NormalPath $env:USERPROFILE) -and -not $rootLike)
+            $isParent = ($parent -and $c -eq $parent -and $c -ne (Get-NormalPath $env:USERPROFILE '') -and -not $rootLike)
             if ($c -eq $lib -or $c.StartsWith($lib + '\') -or $isParent) {
                 $found += [pscustomobject]@{ Path = $d.FullName; Config = $j; InWorkspace = $false; Misconfigured = (Test-LibraryOverlap $d.FullName $j.library) }
             }

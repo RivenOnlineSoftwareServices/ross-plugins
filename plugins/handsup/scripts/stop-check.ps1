@@ -12,7 +12,8 @@
 # prompt (every block reason starts with $tok):
 #   - normal case: work after the last log entry is blocked up to 2 times a turn,
 #     and the check also covers work done in the continuation after a block;
-#   - library overlapping the workspace (misconfigured), more than one matching
+#   - library overlapping the workspace (misconfigured), a library or private wiki
+#     setting that is not a full folder path, more than one matching
 #     scheme, or an unreadable/missing transcript: one fixed nudge per turn, and
 #     it is not remembered across turns. Named residual: work done in such a
 #     turn is not asked for again later (setup refuses to save an overlapping
@@ -52,7 +53,8 @@ $tp = [string]$inp.transcript_path
 $unreadable = (-not $tp -or -not (Test-Path -LiteralPath $tp))
 
 $wsKey = if ($ws) { Get-NormalPath $ws.Path } else { '' }
-$libKey = if ($ws) { Get-NormalPath ([string]$ws.Config.library) } else { '' }
+# The library must be a full path ('' base): "C:lib", "\lib" or "lib" cannot be placed reliably.
+$libKey = if ($ws -and $ws.Config.library) { Get-NormalPath ([string]$ws.Config.library) '' } else { '' }
 $logKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'log.md') } else { '' }
 # Only the workspace's own tasks.md is exempt (a nested tasks.md is a real file).
 $tasksKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'tasks.md') } else { '' }
@@ -61,7 +63,12 @@ $tasksKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'tasks.md') } else { '
 # memory folder) are exempt from counting as work. Any other edit there (a real
 # page such as projects\plan.md) is work. If the wiki path equals, contains or
 # sits inside the library path, nothing is exempt: every edit counts.
-$wikiKey = if ($ws) { Get-NormalPath $(if ($ws.Config.privateWiki) { [string]$ws.Config.privateWiki } else { Join-Path $ws.Path 'Wiki' }) } else { '' }
+# A relative privateWiki setting belongs to the workspace, never to the folder the chat runs in.
+$wikiKey = if ($ws) { Get-NormalPath $(if ($ws.Config.privateWiki) { [string]$ws.Config.privateWiki } else { Join-Path $ws.Path 'Wiki' }) $ws.Path } else { '' }
+# A library or private wiki setting that cannot be keyed (Get-NormalPath's "?") is a broken
+# setting: where work lands is unknown, so any edit counts as work and gets one fixed nudge
+# per turn that names the setting (Codex PR #7 round 4, Gemini class sweep B6).
+$badCfg = [bool]($ws -and ($libKey.StartsWith('?') -or $wikiKey.StartsWith('?')))
 $wikiExempt = [bool]$wikiKey
 if ($wikiKey -and $libKey -and ($wikiKey -eq $libKey -or $wikiKey.StartsWith($libKey + '\') -or $libKey.StartsWith($wikiKey + '\'))) { $wikiExempt = $false }
 $wikiBook = @('log.md', 'state.md', 'index.md', 'tasks.md')
@@ -91,7 +98,9 @@ function Test-OwnInstall {
     $root = if ($env:CLAUDE_PLUGIN_ROOT) { $env:CLAUDE_PLUGIN_ROOT } else { Split-Path -Parent $PSScriptRoot }
     $inst = Get-HandsUpUserInstall
     if (-not $inst) { return $false }
-    try { return ([IO.Path]::GetFullPath($root).TrimEnd([char]92) -ieq $inst) } catch { return $false }
+    # Both sides through the one canonicaliser (Gemini PR #7 class sweep B8); a "?" key never matches.
+    $a = Get-NormalPath $root ''; $b = Get-NormalPath $inst ''
+    return [bool]($a -and -not $a.StartsWith('?') -and $a -eq $b)
 }
 function Test-ReadOnly([string]$cmd) {
     # True only when every segment starts with a read-only command and no output
@@ -130,70 +139,79 @@ function Test-ReadOnly([string]$cmd) {
 # questions is not logged (there is nothing to log). A log.md edit counts only
 # once its tool result arrives without an error (a failed Edit logged nothing).
 # A user prompt starts a new turn; lines holding this hook's own block reason
-# are counted per turn. Only lines holding a tool call, a tool result or a
-# prompt are looked at, to keep this fast on long chats.
+# are counted per turn.
+#
+# Every decision is made on the PARSED record (Codex PR #7 rounds 1-4 and the Gemini
+# class sweep): its own type ("user" or "assistant", compared case-sensitively, as JSON
+# is), its content items' types, and a result's tool_use_id. Text only decides which
+# lines are worth parsing, and a line is skipped only when no spelling of it could
+# matter. JSON spells a name literally (with any spacing around the colon) or with
+# \u escapes, and a quote inside a string is always written \", so the markers below
+# match only real JSON structure, never text. A line is parsed when it:
+#   - holds a \u escape of a printable ASCII character (Claude Code never writes one;
+#     its spelling cannot be judged by text), or
+#   - holds a "type":"tool_use" marker (it may hold a call), or
+#   - holds a "type":"user" marker, unless it also holds a tool_result item marker
+#     with a tool_use_id (a prompt or hook feedback is parsed; a plain result is not), or
+#   - holds a tool_result marker while a log.md edit waits for its result, and holds
+#     that call's id (ids are letters, digits, "_" and "-": any other id is parsed).
+# What is left unparsed are result lines that answer no pending log.md edit: they can
+# be megabytes (file reads), and parsing every one could run past the hook's time limit.
 $k = 0; $lastLog = -1; $lastWork = -1; $turnStart = 0; $blocks = 0
-$pendingLog = @{}
+# Tool ids are case-sensitive: an ordinal dictionary, not PowerShell's case-blind hashtable.
+$pendingLog = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
 # Opening or reading the transcript can fail even after Test-Path succeeded (a
 # lock, an access change, the file removed). That is not proof that no work
 # happened, so it is treated as work (one nudge) and never as an error exit.
 try {
 if (-not $unreadable) {
 foreach ($line in [IO.File]::ReadLines($tp)) {
-    $isCall = ($line.IndexOf('"tool_use"') -ge 0)
-    $isResult = ($line.IndexOf('"tool_result"') -ge 0)
-    # A user record with no tool_result ITEM is a prompt (or hook feedback) even when
-    # its text holds the words "tool_use" or "tool_result" (0.3.1, finder item 1).
-    # Matched with any JSON spacing (Codex PR #7 round 3): "type": "user" is still a user record.
-    $hasUser = $line -match '"type"\s*:\s*"user"'
-    $isPrompt = $hasUser -and ($line -notmatch '"type"\s*:\s*"tool_result"')
-    if ($isPrompt -or (-not $isCall -and -not $isResult)) {
-        if (-not $hasUser) { continue }
-        # Only a PARSED user record counts. Claude Code writes Stop-hook feedback as a
-        # user record with isMeta true whose text starts "Stop hook feedback:"; a block
-        # of this hook also holds $tok. Any other meta record is ignored; a record
-        # without isMeta is a real prompt and starts a new turn (user text that merely
-        # holds $tok is a prompt, never a block).
-        $u = $null; try { $u = $line | ConvertFrom-Json } catch { continue }
-        $mc = $u.message.content
-        # Decided on the PARSED record, not its spelling (Codex PR #7 round 1): a record with
-        # any tool_result item is a tool result however its JSON is spaced, and goes on to
-        # the result handling below; it never starts a turn or resets the block count.
-        $hasResult = ($mc -isnot [string]) -and (@(@($mc) | Where-Object { $_.type -eq 'tool_result' }).Count -gt 0)
-        # Only a record whose own type is "user" is a prompt: an assistant tool call whose input
-        # merely holds "type":"user" is a call and goes on to the call handling (Gemini PR #7 item 4).
-        if ($u.type -eq 'user' -and -not $hasResult) {
-            $txt = if ($mc -is [string]) { $mc } else { (@($mc) | ForEach-Object { if ($_.type -eq 'text') { [string]$_.text } }) -join "`n" }
-            if ($u.isMeta -eq $true) { if ($txt.StartsWith('Stop hook feedback:') -and $txt.Contains($tok)) { $blocks++ } }
+    $parse = ($line -match '\\u00[2-7][0-9A-Fa-f]') -or ($line -match '"type"\s*:\s*"tool_use"')
+    $resultMark = $line -match '"type"\s*:\s*"tool_result"'
+    if (-not $parse -and $line -match '"type"\s*:\s*"user"') {
+        $parse = -not ($resultMark -and $line -match '"tool_use_id"\s*:')
+    }
+    if (-not $parse -and $resultMark -and $pendingLog.Count -gt 0) {
+        foreach ($id in $pendingLog.Keys) {
+            if ($id -cnotmatch '^[A-Za-z0-9_-]+$' -or $line.IndexOf($id, [StringComparison]::Ordinal) -ge 0) { $parse = $true; break }
+        }
+    }
+    if (-not $parse) { continue }
+    $o = $null; try { $o = $line | ConvertFrom-Json } catch { continue }
+    $mc = $o.message.content
+    $items = @($mc)
+    if ($o.type -ceq 'user') {
+        $results = @(if ($mc -isnot [string]) { $items | Where-Object { $_.type -ceq 'tool_result' } })
+        if ($results.Count -eq 0) {
+            # A prompt or hook feedback. Claude Code writes Stop-hook feedback as a user
+            # record with isMeta true whose text starts "Stop hook feedback:"; a block of
+            # this hook also holds $tok. Any other meta record is ignored; a record without
+            # isMeta is a real prompt and starts a new turn (user text that merely holds
+            # $tok is a prompt, never a block).
+            $txt = if ($mc -is [string]) { $mc } else { ($items | ForEach-Object { if ($_.type -ceq 'text') { [string]$_.text } }) -join "`n" }
+            if ($o.isMeta -eq $true) { if ($txt.StartsWith('Stop hook feedback:') -and $txt.Contains($tok)) { $blocks++ } }
             else { $blocks = 0; $turnStart = $k }
             continue
         }
-    }
-    if (-not $isCall) {
-        # A line with only tool results is parsed only when it may answer a
-        # pending log.md edit: results can be megabytes (file reads), and
-        # parsing every one could run past the hook's time limit.
-        if ($pendingLog.Count -eq 0) { continue }
-        $hit = $false
-        foreach ($id in $pendingLog.Keys) { if ($line.IndexOf($id) -ge 0) { $hit = $true; break } }
-        if (-not $hit) { continue }
-    }
-    $o = $null; try { $o = $line | ConvertFrom-Json } catch { continue }
-    foreach ($c in @($o.message.content)) {
-        if ($c.type -eq 'tool_result') {
+        # A tool result: it never starts a turn. It may confirm a pending log.md edit.
+        foreach ($c in $results) {
             $id = [string]$c.tool_use_id
             if ($id -and $pendingLog.ContainsKey($id)) {
                 if ($c.is_error -ne $true -and $pendingLog[$id] -gt $lastLog) { $lastLog = $pendingLog[$id] }
-                $pendingLog.Remove($id)
+                [void]$pendingLog.Remove($id)
             }
-            continue
         }
-        if ($c.type -ne 'tool_use') { continue }
+        continue
+    }
+    # Only Claude's own (assistant) records hold its tool calls.
+    if ($o.type -cne 'assistant') { continue }
+    foreach ($c in $items) {
+        if ($c.type -cne 'tool_use') { continue }
         $k++
         $tool = [string]$c.name
-        if ($ambiguous) {
-            # No workspace to compare paths with: any edit, any shell command that
-            # is not read-only, or any send is work.
+        if ($ambiguous -or $badCfg) {
+            # No workspace (or no usable library or wiki setting) to compare paths with: any
+            # edit, any shell command that is not read-only, or any send is work.
             if ($editTools -contains $tool -or ($tool -like 'mcp__*' -and $tool -like '*__send') -or ($shellTools -contains $tool -and -not (Test-ReadOnly ([string]$c.input.command)))) { $lastWork = $k }
         } elseif ($editTools -contains $tool) {
             # NotebookEdit names its file in notebook_path, the others in file_path.
@@ -230,6 +248,15 @@ if ($active -and $blocks -eq 0) { exit 0 }
 if ($ambiguous) {
     if ($lastWork -gt $turnStart -and $blocks -lt 1) {
         Send-Block "more than one scheme matches this folder (the briefing lists them), so your work cannot be logged to the right workspace. Tell the person in one plain line to move this chat to the chosen scheme's own workspace folder (under HandsUp in their user folder) before doing more work, then finish your reply."
+    }
+    exit 0
+}
+
+if ($badCfg) {
+    # The library or private wiki setting is not a full folder path: work cannot be placed, so
+    # say what is wrong instead of asking for a log entry (one nudge per turn, not remembered).
+    if ($lastWork -gt $turnStart -and $blocks -lt 1) {
+        Send-Block "this workspace's handsup.json names a library or private wiki folder that is not a full folder path (such as C:\...), so your work cannot be checked. Do not edit log.md for this. Tell the person in one plain line to run /handsup:setup again to fix it, then finish your reply."
     }
     exit 0
 }

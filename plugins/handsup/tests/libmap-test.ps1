@@ -204,6 +204,11 @@ Write-Req @{ script = 'docx-to-text'; library = $lib }
 Check-Rejected 'a request written for another script' 'library-map' 'different script'
 Write-Req @{ script = 'library-map'; library = 'lib\relative' }
 Check-Rejected 'a relative library path' 'library-map' 'library must be a full path'
+# Gemini PR #7 class sweep B10: a device or long-path prefix is refused; a forward-slash share is a full path.
+Write-Req @{ script = 'library-map'; library = ('\\?\' + $lib) }
+Check-Rejected 'a "\\?\" library path' 'library-map' 'library must be a full path'
+Write-Req @{ script = 'library-map'; library = '\\.\PhysicalDrive0' }
+Check-Rejected 'a device path' 'library-map' 'library must be a full path'
 Write-Req @{ script = 'library-map'; library = ($lib + [string][char]1 + "x") }
 Check-Rejected 'a library path with a control character' 'library-map' 'library must be a full path'
 Write-Req @{ script = 'library-map' }
