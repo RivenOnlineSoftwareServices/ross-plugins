@@ -144,9 +144,11 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
     $isResult = ($line.IndexOf('"tool_result"') -ge 0)
     # A user record with no tool_result ITEM is a prompt (or hook feedback) even when
     # its text holds the words "tool_use" or "tool_result" (0.3.1, finder item 1).
-    $isPrompt = ($line.IndexOf('"type":"user"') -ge 0) -and ($line.IndexOf('"type":"tool_result"') -lt 0)
+    # Matched with any JSON spacing (Codex PR #7 round 3): "type": "user" is still a user record.
+    $hasUser = $line -match '"type"\s*:\s*"user"'
+    $isPrompt = $hasUser -and ($line -notmatch '"type"\s*:\s*"tool_result"')
     if ($isPrompt -or (-not $isCall -and -not $isResult)) {
-        if ($line.IndexOf('"type":"user"') -lt 0) { continue }
+        if (-not $hasUser) { continue }
         # Only a PARSED user record counts. Claude Code writes Stop-hook feedback as a
         # user record with isMeta true whose text starts "Stop hook feedback:"; a block
         # of this hook also holds $tok. Any other meta record is ignored; a record

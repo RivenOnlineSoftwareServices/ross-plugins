@@ -16,6 +16,14 @@ function Get-NormalPath([string]$p) {
     if (-not $p) { return '' }
     $q = $p.Replace('/', '\')
     try {
+        # Codex PR #7 round 3: a drive-relative path ("C:letters\x") depends on that drive's current
+        # folder, which a hook cannot know: it fails closed. A path rooted on the current drive
+        # ("\Users\x") takes the base's drive; with no drive-letter base it fails closed too.
+        if ($q -match '^[A-Za-z]:(?!\\)') { return '?' + $q.ToLowerInvariant() }
+        if ($q -match '^\\(?!\\)') {
+            $b = ([string]$script:HandsUpBase).Replace('/', '\')
+            if ($b -match '^[A-Za-z]:\\') { $q = $b.Substring(0, 2) + $q } else { return '?' + $q.ToLowerInvariant() }
+        }
         # The base may use forward slashes too (a hook cwd of "C:/x/ws"): turned back before joining.
         if (-not [IO.Path]::IsPathRooted($q) -and $script:HandsUpBase) { $q = [IO.Path]::Combine(([string]$script:HandsUpBase).Replace('/', '\'), $q) }
         if ($q -match '^([A-Za-z]:\\|\\\\)') { $q = [IO.Path]::GetFullPath($q) }

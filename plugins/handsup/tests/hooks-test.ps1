@@ -471,6 +471,21 @@ Check 'a forward-slash hook cwd: a relative log.md written last covers the work'
 # Gemini PR #7 item 4: an assistant tool call whose input holds "type":"user" is still a call (work), not a prompt.
 $odd = @{ type = 'tool_use'; id = 'R9'; name = 'Write'; input = @{ type = 'user'; file_path = (Join-Path $ws 'letters\d.docx') } }
 Check 'a tool call whose input holds "type":"user" is still work (blocks)' ((Stop-Run @($prompt1, $odd) @{}) -match 'block')
+# Codex PR #7 round 3, P3: a real prompt written with other JSON spacing still starts a new turn. After two blocks,
+# a spaced prompt and new work must block again (the count was reset).
+$spacedPrompt = '{"type": "user","message":{"role":"user","content":"new request"}}'
+$t1 = Transcript @($prompt1, $letter, $blockNote, $blockNote) 'spp1.jsonl'; $t2 = Transcript @($letter) 'spp2.jsonl'
+$tspp = Join-Path (Split-Path $t1) 'spp.jsonl'
+Set-Content $tspp (@(Get-Content -LiteralPath $t1) + $spacedPrompt + @(Get-Content -LiteralPath $t2)) -Encoding UTF8
+Check 'fixture: the spaced prompt lacks the compact marker' (-not $spacedPrompt.Contains('"type":"user"'))
+Check 'a prompt with spaced JSON after two blocks starts a new turn (blocks again)' ((Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tspp; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
+# Codex PR #7 round 3, P2: Windows paths without a full drive prefix. "\Users\...\ws\x" is on the chat's drive;
+# "C:x" depends on a drive's current folder the hook cannot know, so it counts as work.
+Check 'fixture: the workspace path starts with a drive letter' ($ws -match '^[A-Za-z]:\\')
+$wsNoDrive = $ws.Substring(2)
+Check 'a workspace edit through a path rooted without a drive is work (blocks)' ((Stop-Run @($prompt1, (PathCall ($wsNoDrive + '\letters\a.docx') 'R10')) @{}) -match 'block')
+Check 'a drive-relative path ("C:letters\x") is work (blocks)' ((Stop-Run @($prompt1, (PathCall ($ws.Substring(0, 2) + 'letters\a.docx') 'R11')) @{}) -match 'block')
+Check 'log.md through a path rooted without a drive, written last, covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall ($wsNoDrive + '\log.md') 'R12'), (OkFor 'R12')) @{}).Trim())
 # Codex PR #7 round 2, P3: a blank result above means "passed", never "the hook failed": Run-Hook merges stderr into
 # the output and records every nonzero exit, so say here, next to the 0.3.1 cases, that none has failed so far.
 Check "every hook run up to the 0.3.1 cases exited 0 ($($badExit -join '; '))" ($badExit.Count -eq 0)
