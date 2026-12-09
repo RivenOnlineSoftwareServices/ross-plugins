@@ -103,12 +103,39 @@ function Test-ReadOnly([string]$cmd) {
 # on long chats.
 $k = 0; $lastLog = -1; $lastWork = -1
 $pendingLog = @{}
+# The /handsup:end flow writes log.md first and then files wiki pages (private
+# wiki, shared wiki). Those wiki edits are the end flow's own filing, not new
+# work, when the flow started in the SAME chat turn (a user prompt starts a new
+# turn) and a log entry was written after it started. Anything else after it
+# (a letter, a shell command, an edit outside a wiki) still counts.
+$turn = 0; $endTurn = -1; $endAt = -1
+function Test-EndFiling([string]$p) {
+    if ($ws.Misconfigured -or $endAt -lt 0 -or $endTurn -ne $turn -or $lastLog -le $endAt) { return $false }
+    if ($wikiExempt -and $p.StartsWith($wikiKey + '\')) { return $true }
+    if ($libKey -and $p.StartsWith($libKey + '\')) {
+        $rest = $p.Substring($libKey.Length + 1)
+        $first = $rest.Split('\')[0]
+        return ($rest.Contains('\') -and $first.EndsWith(' wiki'))
+    }
+    return $false
+}
 # Opening or reading the transcript can fail even after Test-Path succeeded (a
 # lock, an access change, the file removed). That is not proof that no work
 # happened, so it is treated as work (one nudge) and never as an error exit.
 try {
 if (-not $unreadable) {
 foreach ($line in [IO.File]::ReadLines($tp)) {
+    if ($line.IndexOf('"type":"user"') -ge 0 -and $line.IndexOf('"tool_result"') -lt 0 -and $line.IndexOf('"tool_use"') -lt 0) {
+        # A user prompt starts a new turn; the /handsup:end command is recognised here.
+        $u = $null; try { $u = $line | ConvertFrom-Json } catch { }
+        if ($u) {
+            $turn++
+            $ct = $u.message.content
+            $ut = if ($ct -is [string]) { $ct } else { (@($ct) | ForEach-Object { [string]$_.text }) -join ' ' }
+            if ($ut -match '<command-name>/?handsup:end</command-name>') { $endAt = $k; $endTurn = $turn }
+        }
+        continue
+    }
     if ($line.IndexOf('"tool_use"') -lt 0) {
         # A line with only tool results is parsed only when it may answer a
         # pending log.md edit: results can be megabytes (file reads), and
@@ -131,6 +158,7 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
         if ($c.type -ne 'tool_use') { continue }
         $k++
         $tool = [string]$c.name
+        if ($tool -eq 'Skill' -and [string]$c.input.skill -eq 'handsup:end') { $endAt = $k; $endTurn = $turn }
         if ($ambiguous) {
             # No workspace to compare paths with: any edit, any shell command that
             # is not read-only, or any send is work.
@@ -139,6 +167,7 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
             # NotebookEdit names its file in notebook_path, the others in file_path.
             $p = Get-NormalPath $(if ($c.input.file_path) { [string]$c.input.file_path } else { [string]$c.input.notebook_path })
             if (-not $p) { continue }
+            if (Test-EndFiling $p) { continue }
             # Inside the library is decided FIRST: any edit there is work, even the
             # workspace log.md when the library is (or contains) the workspace.
             # Only then do the log and bookkeeping exemptions apply.
@@ -176,7 +205,7 @@ function Get-MarkerFile {
     return Join-Path $dir ('log-owed-' + $h.Substring(0, 24) + '.json')
 }
 function Read-Marker {
-    try { $f = Get-MarkerFile; if ($f -and (Test-Path -LiteralPath $f)) { return (Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json) } } catch { }
+    try { $f = Get-MarkerFile; if ($f -and (Test-Path -LiteralPath $f)) { return (Get-Content -LiteralPath $f -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json) } } catch { }
     return $null
 }
 function Set-Marker([int]$k0, [int]$told) {
@@ -195,12 +224,12 @@ function Test-MarkerOwed {
     # True while a marker exists and no log entry has been written since it was made.
     try {
         $f = Get-MarkerFile; if (-not $f -or -not (Test-Path -LiteralPath $f)) { return $false }
-        $m = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json
+        $m = Get-Content -LiteralPath $f -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
         # k0 = tool calls seen when the marker was made (-1: transcript unknown, then a
         # log entry later than any work in the now readable transcript is the best evidence).
         $logged = (($m.k0 -ge 0 -and $lastLog -gt $m.k0) -or ($m.k0 -lt 0 -and $lastLog -ge 0 -and $lastLog -gt $lastWork))
         $lf = Join-Path $ws.Path 'log.md'
-        if (-not $logged -and (Test-Path -LiteralPath $lf)) { $logged = ((Get-Item -LiteralPath $lf).LastWriteTimeUtc.Ticks -gt [int64]$m.time) }
+        if (-not $logged -and (Test-Path -LiteralPath $lf)) { $logged = ((Get-Item -LiteralPath $lf -ErrorAction Stop).LastWriteTimeUtc.Ticks -gt [int64]$m.time) }
         if ($logged) { Remove-Item -LiteralPath $f -Force; return $false }
         return $true
     } catch { return $false }

@@ -15,7 +15,7 @@ function Get-NormalPath([string]$p) {
 
 function Read-HandsUpJson([string]$file) {
     # $null when the file is missing or is not valid JSON: never throw from a hook.
-    try { return Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json } catch { return $null }
+    try { return Get-Content -LiteralPath $file -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json } catch { return $null }
 }
 
 function Get-HandsUpSetting($cfg, [string]$name, $default) {
@@ -32,6 +32,8 @@ function Get-HandsUpSetting($cfg, [string]$name, $default) {
         if ($null -eq $v) { return $default }
         if ($default -is [bool]) { if ($v -is [bool]) { return $v }; return $default }
         if ($default -is [int]) {
+            # changedFilesDays is documented as 0-30: anything outside uses the default.
+            if ($name -eq 'changedFilesDays' -and $v -is [ValueType] -and ([double]$v -lt 0 -or [double]$v -gt 30)) { return $default }
             if (($v -is [int] -or $v -is [long] -or $v -is [double] -or $v -is [decimal]) -and [math]::Floor([double]$v) -eq [double]$v) {
                 return [int][math]::Max(-1000, [math]::Min(1000, [double]$v))
             }
@@ -126,7 +128,10 @@ function Find-HandsUpMatches([string]$cwd) {
             # folder, which can hold several of the scheme's libraries), but never
             # the user's home folder itself, which sits above everything.
             $parent = Get-NormalPath ([IO.Path]::GetDirectoryName($j.library.TrimEnd('\', '/')))
-            $isParent = ($parent -and $c -eq $parent -and $c -ne (Get-NormalPath $env:USERPROFILE))
+            # A drive root (D:) or a UNC server or share root is never "the folder above
+            # the library": that would claim every chat opened there.
+            $rootLike = ($c -match '^[a-z]:$' -or $c -match '^\\\\[^\\]+(\\[^\\]+)?$')
+            $isParent = ($parent -and $c -eq $parent -and $c -ne (Get-NormalPath $env:USERPROFILE) -and -not $rootLike)
             if ($c -eq $lib -or $c.StartsWith($lib + '\') -or $isParent) {
                 $found += [pscustomobject]@{ Path = $d.FullName; Config = $j; InWorkspace = $false; Misconfigured = (Test-LibraryOverlap $d.FullName $j.library) }
             }
