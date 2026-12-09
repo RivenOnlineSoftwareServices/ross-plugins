@@ -438,6 +438,102 @@ Check 'user prompts quoting the hook text start a new turn (earlier real blocks 
 Check 'another hook''s feedback record is not a block of this hook' ((Stop-Run @($prompt1, $letter, $otherNote, $otherNote) @{}) -match 'block')
 Check 'a real block record is counted (two real ones pass)' (-not (Stop-Run @($prompt1, $letter, $blockNote, $blockNote) @{}).Trim())
 Check 'a user prompt that mentions tool_use or tool_result is still a turn boundary' ((Stop-Run @($prompt1, $letter, $blockNote, $blockNote, @{ type = 'user_text'; text = 'what does "tool_use" and "tool_result" mean?' }, $letter) @{}) -match 'block')
+# 0.3.1 (finder item 1): a prompt that is exactly the word puts the LITERAL "tool_use" / "tool_result" (quotes included) in its JSON line.
+foreach ($w in @('tool_use', 'tool_result')) {
+    $tp = Transcript @($prompt1, $letter, $blockNote, $blockNote, @{ type = 'user_text'; text = $w }, $letter) "lit-$w.jsonl"
+    Check "fixture: the prompt record itself holds the literal `"$w`"" (@(Get-Content -LiteralPath $tp | Where-Object { $_.Contains('"type":"user"') -and $_.Contains('"content":"' + $w + '"') }).Count -eq 1)
+    Check "a prompt whose JSON holds the literal `"$w`" is still a turn boundary (blocks again)" ((Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tp; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
+}
+
+# Codex PR #7 round 1: a REAL tool result written with other JSON spacing stays a result. After two blocks it must
+# not start a turn (which would reset the count and block a third time).
+$spaced = '{"type":"user","message":{"content":[{"type": "tool_result","tool_use_id":"x9","content":"ok"}]}}'
+$t1 = Transcript @($prompt1, $letter, $blockNote, $blockNote) 'sp1.jsonl'; $t2 = Transcript @($letter) 'sp2.jsonl'
+$tsp = Join-Path (Split-Path $t1) 'sp.jsonl'
+Set-Content $tsp (@(Get-Content -LiteralPath $t1) + $spaced + @(Get-Content -LiteralPath $t2)) -Encoding UTF8
+Check 'fixture: the spaced line is a tool result without the compact marker' ($spaced.Contains('"type":"user"') -and -not $spaced.Contains('"type":"tool_result"'))
+Check 'a tool result with spaced JSON after two blocks is not a new turn (passes at the bound)' (-not (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tsp; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out.Trim())
+
+# 0.3.1 (finder item 2): tool paths are compared after resolving '..' and relative paths against the chat's folder.
+function PathCall($p, $id) { @{ type = 'tool_use'; id = $id; name = 'Write'; input = @{ file_path = $p } } }
+function OkFor($id) { @{ type = 'tool_result'; tool_use_id = $id; content = 'ok' } }
+Check 'a relative letters path is real work (blocks)' ((Stop-Run @($prompt1, (PathCall 'letters\b.docx' 'R1')) @{}) -match 'block')
+Check 'a relative log.md written last covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall 'log.md' 'R2'), (OkFor 'R2')) @{}).Trim())
+Check "a log.md reached through '..' written last covers the work" (-not (Stop-Run @($prompt1, $letter, (PathCall (Join-Path $ws 'letters\..\log.md') 'R3'), (OkFor 'R3')) @{}).Trim())
+Check "a '..' path that leaves the workspace's log.md for letters is real work (alone)" ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'log.md\..\letters\c.docx') 'R4'), (OkFor 'R4')) @{}) -match 'block')
+Check "a '..' path that leaves Wiki\memory for letters is real work (alone)" ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'Wiki\memory\..\..\letters\c.docx') 'R6')) @{}) -match 'block')
+# Gemini PR #7 item 3: a '..' path that cannot be resolved fails closed (counts as work), never as a bookkeeping file.
+Check "an unresolvable '..' path under Wiki\memory is work, not bookkeeping" ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'Wiki\memory\..\..\letters\note.txt:stream') 'R7')) @{}) -match 'block')
+# Gemini PR #7 item 2: a hook cwd with forward slashes still anchors relative paths.
+$wsFwd = $ws.Replace([string][char]92, '/')
+$tf = Transcript @($prompt1, $letter, (PathCall 'log.md' 'R8'), (OkFor 'R8')) 'fwd.jsonl'
+Check 'a forward-slash hook cwd: a relative log.md written last covers the work' (-not (Run-Hook 'stop-check.ps1' (@{ cwd = $wsFwd; transcript_path = $tf; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out.Trim())
+# Gemini PR #7 item 4: an assistant tool call whose input holds "type":"user" is still a call (work), not a prompt.
+$odd = @{ type = 'tool_use'; id = 'R9'; name = 'Write'; input = @{ type = 'user'; file_path = (Join-Path $ws 'letters\d.docx') } }
+Check 'a tool call whose input holds "type":"user" is still work (blocks)' ((Stop-Run @($prompt1, $odd) @{}) -match 'block')
+# Codex PR #7 round 3, P3: a real prompt written with other JSON spacing still starts a new turn. After two blocks,
+# a spaced prompt and new work must block again (the count was reset).
+$spacedPrompt = '{"type": "user","message":{"role":"user","content":"new request"}}'
+$t1 = Transcript @($prompt1, $letter, $blockNote, $blockNote) 'spp1.jsonl'; $t2 = Transcript @($letter) 'spp2.jsonl'
+$tspp = Join-Path (Split-Path $t1) 'spp.jsonl'
+Set-Content $tspp (@(Get-Content -LiteralPath $t1) + $spacedPrompt + @(Get-Content -LiteralPath $t2)) -Encoding UTF8
+Check 'fixture: the spaced prompt lacks the compact marker' (-not $spacedPrompt.Contains('"type":"user"'))
+Check 'a prompt with spaced JSON after two blocks starts a new turn (blocks again)' ((Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tspp; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
+# Codex PR #7 round 3, P2: Windows paths without a full drive prefix. "\Users\...\ws\x" is on the chat's drive;
+# "C:x" depends on a drive's current folder the hook cannot know, so it counts as work.
+Check 'fixture: the workspace path starts with a drive letter' ($ws -match '^[A-Za-z]:\\')
+$wsNoDrive = $ws.Substring(2)
+Check 'a workspace edit through a path rooted without a drive is work (blocks)' ((Stop-Run @($prompt1, (PathCall ($wsNoDrive + '\letters\a.docx') 'R10')) @{}) -match 'block')
+Check 'a drive-relative path ("C:letters\x") is work (blocks)' ((Stop-Run @($prompt1, (PathCall ($ws.Substring(0, 2) + 'letters\a.docx') 'R11')) @{}) -match 'block')
+Check 'log.md through a path rooted without a drive, written last, covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall ($wsNoDrive + '\log.md') 'R12'), (OkFor 'R12')) @{}).Trim())
+
+# Codex PR #7 round 4 and the Gemini class sweep, class A: every decision is made on the PARSED record,
+# whatever the JSON spelling (spacing, \u escapes) or whatever else the line holds.
+Write-Cfg @{} $lib
+function Run-Lines($lines, $name) {
+    $tf = Join-Path $Root $name; Set-Content $tf $lines -Encoding UTF8
+    return (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tf; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out
+}
+function Lines($calls, $name) { return @(Get-Content -LiteralPath (Transcript $calls $name)) }
+$two = Lines @($prompt1, $letter, $blockNote, $blockNote) 'a0.jsonl'
+$after = Lines @($letter) 'a1.jsonl'
+$escPrompt = '{"type":"us\u0065r","message":{"role":"user","content":"new request"}}'
+Check 'a prompt whose type is written with a \u escape, after two blocks, starts a new turn (blocks again)' ((Run-Lines ($two + $escPrompt + $after) 'a2.jsonl') -match 'block')
+$metaPrompt = '{"type":"user","meta":{"type":"tool_result"},"message":{"role":"user","content":"new request"}}'
+Check 'a prompt holding a "type":"tool_result" object outside its content, after two blocks, starts a new turn' ((Run-Lines ($two + $metaPrompt + $after) 'a3.jsonl') -match 'block')
+$escCall = @(Lines @($prompt1, $letter) 'a4.jsonl' | ForEach-Object { $_.Replace('"type":"tool_use"', '"type":"tool\u005fuse"') })
+Check 'fixture: the call is written only with the \u escape' ((($escCall -join "`n").Contains('tool\u005fuse')) -and -not (($escCall -join "`n").Contains('"tool_use"')))
+Check 'a tool call whose type is written with a \u escape is work (blocks)' ((Run-Lines $escCall 'a5.jsonl') -match 'block')
+$escOk = @(Lines @($prompt1, $letter, (PathCall (Join-Path $ws 'log.md') 'L9'), (OkFor 'L9')) 'a6.jsonl' | ForEach-Object { $_.Replace('"type":"tool_result"', '"type":"tool\u005fresult"') })
+Check 'fixture: the log result is written only with the \u escape' ((($escOk -join "`n").Contains('tool\u005fresult')) -and -not (($escOk -join "`n").Contains('"tool_result"')))
+Check 'a log.md result whose type is written with a \u escape confirms the log (no block)' (-not (Run-Lines $escOk 'a7.jsonl').Trim())
+$errOther = @{ type = 'tool_result'; tool_use_id = 'LC'; is_error = $true; content = 'Lc failed' }
+Check 'tool ids are case-sensitive: a failed result for "LC" does not settle the log edit "Lc"' (-not (Stop-Run @($prompt1, $letter, (PathCall (Join-Path $ws 'log.md') 'Lc'), $errOther, (OkFor 'Lc')) @{}).Trim())
+$sysCall = @(Lines @($prompt1, $letter) 'a8.jsonl' | ForEach-Object { $_.Replace('"type":"assistant"', '"type":"system"') })
+Check 'fixture: no assistant record is left' (-not (($sysCall -join "`n").Contains('"assistant"')))
+Check 'a tool_use item in a record that is not Claude''s own (type system) is not a call' (-not (Run-Lines $sysCall 'a9.jsonl').Trim())
+
+# The Gemini class sweep, class B: every path form goes through the one canonicaliser, and a form it
+# cannot key safely counts as work.
+$lp = Join-Path $ws 'log.md'
+Check 'a "\\?\" long-path form of a workspace file is work (blocks)' ((Stop-Run @($prompt1, (PathCall ('\\?\' + (Join-Path $ws 'letters\a.docx')) 'B1')) @{}) -match 'block')
+Check 'log.md in the "\\?\" form, written last, covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall ('\\?\' + $lp) 'B2'), (OkFor 'B2')) @{}).Trim())
+Check 'log.md::$DATA (the file itself), written last, covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall ($lp + '::$DATA') 'B3'), (OkFor 'B3')) @{}).Trim())
+Check 'a named stream of a workspace file is work (blocks)' ((Stop-Run @($prompt1, (PathCall ((Join-Path $ws 'letters\a.docx') + ':notes') 'B4')) @{}) -match 'block')
+Check 'log.md with a trailing dot (Windows opens log.md), written last, covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall ($lp + '.') 'B5'), (OkFor 'B5')) @{}).Trim())
+Check 'tasks.md with a trailing dot alone is bookkeeping' (-not (Stop-Run @($prompt1, (PathCall ((Join-Path $ws 'tasks.md') + '.') 'B6')) @{}).Trim())
+Check 'an 8.3 short name inside the workspace is work (blocks)' ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'LETTER~1\a.docx') 'B7')) @{}) -match 'block')
+Check 'a "~\" path is work (blocks)' ((Stop-Run @($prompt1, (PathCall '~\HandsUp\x\a.docx' 'B8')) @{}) -match 'block')
+# Codex PR #7 round 4, P2: a library or private wiki setting that is not a full path is a broken setting.
+Check 'a drive-relative library setting: an edit anywhere gets the broken-setting nudge' ((Stop-RunLib @($prompt1, (PathCall 'D:\elsewhere\shared\x.docx' 'B9')) 'C:shared') -match 'not a full folder path')
+Check 'a drive-relative private wiki setting gets the broken-setting nudge' ((Stop-Run @($prompt1, $letter) @{} 'C:wiki') -match 'not a full folder path')
+Check 'a relative private wiki setting is a folder of the workspace: its state.md is bookkeeping' (-not (Stop-Run @($prompt1, (PathCall (Join-Path $ws 'Wiki2\state.md') 'B10')) @{} 'Wiki2').Trim())
+# Codex PR #7 round 2, P3: a blank result above means "passed", never "the hook failed": Run-Hook merges stderr into
+# the output and records every nonzero exit, so say here, next to the 0.3.1 cases, that none has failed so far.
+Check "every hook run up to the 0.3.1 cases exited 0 ($($badExit -join '; '))" ($badExit.Count -eq 0)
+Check "tasks.md reached through '..' alone is bookkeeping" (-not (Stop-Run @($prompt1, (PathCall (Join-Path $ws 'letters\..\tasks.md') 'R5')) @{}).Trim())
+# 0.3.1 (finder item 5): following the CLAUDE.md order (wiki and tasks.md first, log.md last) is never blocked.
+Check 'CLAUDE.md order: letter, wiki page, tasks.md, then log.md last: passes' (-not (Stop-Run @($prompt1, $letter, (WikiCall 'projects\plan.md' 'O1'), (PathCall (Join-Path $ws 'tasks.md') 'O2'), (PathCall (Join-Path $ws 'log.md') 'O3'), (OkFor 'O3')) @{}).Trim())
 
 # Item 2 (PR #6 rounds 1 and 2): only the three EXACT fixed launcher commands count as read-only. The launcher
 # holds no path, so there is no path to forge and no ".." to resolve: any other command is judged by the normal rules.
