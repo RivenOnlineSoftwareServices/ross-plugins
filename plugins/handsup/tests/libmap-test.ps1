@@ -624,7 +624,8 @@ $noRule = @()
 foreach ($f in $texts) {
     $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8
     if ($t -notmatch '-EncodedCommand ') { continue }
-    $leaf = Split-Path $f -Leaf
+    # Name a skill by its folder: every skill file is SKILL.md, so the leaf alone never matched '^setup'.
+    $leaf = Split-Path $f -Leaf; if ($leaf -eq 'SKILL.md') { $leaf = (Split-Path (Split-Path $f -Parent) -Leaf) + '/SKILL.md' }
     if ($t -notmatch 'LAUNCH ERROR' -or $t -notmatch 'REQUEST ERROR' -or $t -notmatch 'nonzero' -or $t -notmatch 'did not run' -or $t -notmatch 'never infer') { $noRule += $leaf; continue }
     # One rule sentence per command in start, letter and the wiki template (setup states it once and refers to it).
     $cmds = [regex]::Matches($t, '`powershell [^`]*-EncodedCommand [^`]+`').Count
