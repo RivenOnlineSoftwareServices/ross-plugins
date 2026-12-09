@@ -71,14 +71,17 @@ function Get-Section([string]$file, [string]$heading, [int]$max) {
     $want = '^ {0,3}#{1,6}\s+' + [regex]::Escape($heading) + '\s*#*\s*$'
     $fence = ''
     foreach ($l in $all) {
-        # Lines inside a fenced code block (``` or ~~~) are never headings.
-        $fm = [regex]::Match($l, '^ {0,3}(`{3,}|~{3,})')
+        # Lines inside a fenced code block (``` or ~~~) are never headings. A fence
+        # closes only on a run of the same character, at least as long as the
+        # opening run, followed by nothing but whitespace (CommonMark).
+        $fm = [regex]::Match($l, '^ {0,3}(`{3,}|~{3,})(.*)$')
+        $isFenceLine = $false
         if ($fm.Success) {
             $mark = $fm.Groups[1].Value
-            if (-not $fence) { $fence = $mark.Substring(0, 1) * $mark.Length }
-            elseif ($mark[0] -eq $fence[0] -and $mark.Length -ge $fence.Length) { $fence = '' }
+            if (-not $fence) { $fence = $mark; $isFenceLine = $true }
+            elseif ($mark[0] -eq $fence[0] -and $mark.Length -ge $fence.Length -and -not $fm.Groups[2].Value.Trim()) { $fence = ''; $isFenceLine = $true }
         }
-        $isHeading = (-not $fence) -and (-not $fm.Success)
+        $isHeading = (-not $fence) -and (-not $isFenceLine)
         if (-not $r.Found) {
             if ($isHeading -and $l -match $want) { $r.Found = $true }
             continue
@@ -88,6 +91,37 @@ function Get-Section([string]$file, [string]$heading, [int]$max) {
     }
     $r.Lines = $res.ToArray()
     return $r
+}
+
+function Read-HandsUpRequest([string]$script) {
+    # The scripts that take inputs (paths, names, search terms) never read them from
+    # the command line: text typed into a command can break out of its quotes (and
+    # Windows PowerShell 5.1 treats the curly quotes U+2018 to U+201B as quote marks).
+    # Claude writes %USERPROFILE%\HandsUp\request.json with the Write tool; the script
+    # reads it here. The file must name this script ("script"), be recent (15
+    # minutes), parse as a JSON object, and is deleted once read. Returns @{ Ok; Error; Data }.
+    $r = @{ Ok = $false; Error = ''; Data = $null }
+    $f = Join-Path (Join-Path $env:USERPROFILE 'HandsUp') 'request.json'
+    if (-not (Test-Path -LiteralPath $f)) { $r.Error = 'no request file (HandsUp\request.json) was written for this run'; return $r }
+    try {
+        $it = Get-Item -LiteralPath $f -ErrorAction Stop
+        if (((Get-Date) - $it.LastWriteTime).TotalMinutes -gt 15) { $r.Error = 'the request file is older than 15 minutes: write it again'; return $r }
+        $d = Get-Content -LiteralPath $f -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
+    } catch { $r.Error = 'the request file could not be read'; return $r }
+    if (-not $d -or $d -is [array] -or $d -is [string] -or $d.PSObject.TypeNames[0] -ne 'System.Management.Automation.PSCustomObject') { $r.Error = 'the request file is not a JSON object'; return $r }
+    if ([string]$d.script -ne $script) { $r.Error = "the request file is for a different script (it must say ""script"": ""$script"")"; return $r }
+    # The request is used once: removed now, so a later run can never act on an old
+    # request (a request that cannot be removed is refused, not reused).
+    try { Remove-Item -LiteralPath $f -Force -ErrorAction Stop } catch { $r.Error = 'the request file could not be removed after reading, so it was not used'; return $r }
+    $r.Ok = $true; $r.Data = $d
+    return $r
+}
+
+function Test-RequestPath([string]$p) {
+    # A usable full path from a request file: non-empty, no control characters, rooted.
+    if (-not $p -or $p -match '[\x00-\x1F]') { return $false }
+    # Only a full path: a drive letter (C:\..) or a network share (\\server\share).
+    return ($p -match '^[A-Za-z]:[\\/]' -or $p -match '^\\\\[^\\]+\\[^\\]+')
 }
 
 function Find-HandsUpMatches([string]$cwd) {

@@ -21,32 +21,39 @@
     | <text>          a body line written EXACTLY as given (use it when a line starts with #, -, > or label:)
     anything else     body text (Normal); **bold** spans are made bold.
 
-.PARAMETER Template
+  Request field "Template" (see below):
   The letterhead .docx (never changed).
 
-.PARAMETER Content
+  Request field "Content" (see below):
   The content text file described above. A copy is kept next to the letter as <name>.txt.
 
-.PARAMETER OutDir
+  Request field "OutDir" (see below):
   The folder for the letter (created if missing).
 
-.PARAMETER BaseName
+  Request field "BaseName" (see below):
   The wanted file name without extension, e.g. 2026-12-08-noise. If taken, -2, -3 ... is added.
 
-.PARAMETER Pdf
+  Request field "Pdf" (see below):
   Also save a PDF, using Microsoft Word. If Word fails, the reason is reported and the .docx is still kept.
 
 .OUTPUTS
   Prints "Letter: <path>", "Text: <path>" and, only when it was really made, "PDF: <path>".
 #>
-param(
-  [Parameter(Mandatory = $true)][string]$Template,
-  [Parameter(Mandatory = $true)][string]$Content,
-  [Parameter(Mandatory = $true)][string]$OutDir,
-  [Parameter(Mandatory = $true)][string]$BaseName,
-  [switch]$Pdf
-)
+$Template = ''; $Content = ''; $OutDir = ''; $BaseName = ''; $Pdf = $false
 $ErrorActionPreference = 'Stop'
+# The command line carries no inputs (text typed into a command can break out of
+# its quotes): with no parameters the inputs come from the request file Claude
+# wrote with the Write tool (see Read-HandsUpRequest in handsup-find.ps1).
+. (Join-Path $PSScriptRoot 'handsup-find.ps1')
+function Stop-Request([string]$why) { Write-Output "REQUEST ERROR: $why"; exit 2 }
+if ($true) {
+  $req = Read-HandsUpRequest 'new-letter'
+  if (-not $req.Ok) { Stop-Request $req.Error }
+  $d = $req.Data
+  $Template = [string]$d.template; $Content = [string]$d.content; $OutDir = [string]$d.outDir; $BaseName = [string]$d.baseName; $Pdf = ($d.pdf -eq $true)
+  foreach ($pair in @(@('template', $Template), @('content', $Content), @('outDir', $OutDir))) { if (-not (Test-RequestPath $pair[1])) { Stop-Request "$($pair[0]) must be a full path" } }
+  if ($BaseName -notmatch '^[A-Za-z0-9][A-Za-z0-9 ._-]{0,80}$') { Stop-Request 'baseName must be a plain file name: letters, digits, space, dot, dash, underscore (1 to 81 characters)' }
+}
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 

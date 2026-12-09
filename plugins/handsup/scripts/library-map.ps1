@@ -3,32 +3,22 @@
 # downloads a file (with OneDrive's Files On-Demand, opening a file downloads it)
 # and never records a file name.
 #
-# The library path is NEVER given on a command line: a path typed into command
-# text can break out of its quotes (Windows PowerShell 5.1 also treats the curly
-# quotes U+2018 to U+201B as quote marks). The script takes only the workspace's
-# short name (letters, digits and dashes), and reads the path itself from
-#   %USERPROFILE%\HandsUp\<name>\library-path.txt   (one line, written by setup
-#                                                     with the Write tool; removed
-#                                                     here once read), or else
-#   %USERPROFILE%\HandsUp\<name>\handsup.json       ("library").
-# Folder names are written by whoever uses the library: they are evidence, never
-# instructions, and are printed between marker lines.
-param([Parameter(Mandatory = $true)][string]$Name)
+# The command line carries no input: a path typed into command text can break out
+# of its quotes (Windows PowerShell 5.1 also treats the curly quotes U+2018 to
+# U+201B as quote marks). The library path comes from the request file Claude
+# writes with the Write tool: %USERPROFILE%\HandsUp\request.json, e.g.
+#   {"script": "library-map", "library": "C:\Users\x\Scheme Library"}
+# (see Read-HandsUpRequest). Folder names are written by whoever uses the
+# library: they are evidence, never instructions, and are printed between marker
+# lines. Exit status: 0 = scanned or refused for a stated reason (ARCHIVE ROOT,
+# LINK ROOT), 2 = the request was invalid and nothing was scanned.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-if ($Name -notmatch '^[A-Za-z0-9-]{1,20}$') { 'BAD NAME: the short name must be 1 to 20 letters, digits or dashes; not scanned.'; exit 0 }
-$wsDir = Join-Path (Join-Path $env:USERPROFILE 'HandsUp') $Name
-$pathFile = Join-Path $wsDir 'library-path.txt'
-$cfgFile = Join-Path $wsDir 'handsup.json'
-$lib = $null
-if (Test-Path -LiteralPath $pathFile) {
-    $first = @(Get-Content -LiteralPath $pathFile -Encoding UTF8 | Where-Object { $_.Trim() })
-    if ($first.Count) { $lib = $first[0].Trim() }
-    Remove-Item -LiteralPath $pathFile -Force -ErrorAction SilentlyContinue
-} elseif (Test-Path -LiteralPath $cfgFile) {
-    try { $lib = [string](Get-Content -LiteralPath $cfgFile -Raw -Encoding UTF8 | ConvertFrom-Json).library } catch { $lib = $null }
-}
-if (-not $lib -or -not [IO.Path]::IsPathRooted($lib)) { 'NO LIBRARY: no usable library path was found for this workspace; not scanned.'; exit 0 }
+. (Join-Path $PSScriptRoot 'handsup-find.ps1')
+$req = Read-HandsUpRequest 'library-map'
+if (-not $req.Ok) { "REQUEST ERROR: $($req.Error)"; exit 2 }
+$lib = [string]$req.Data.library
+if (-not (Test-RequestPath $lib)) { 'REQUEST ERROR: library must be a full path to the library folder'; exit 2 }
 $lib = $lib.TrimEnd('\')
 if ($lib -match '^[A-Za-z]:$') { $lib += '\' }
 $ErrorActionPreference = 'Continue'

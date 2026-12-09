@@ -9,30 +9,41 @@
   be open in Excel at the same time; nothing is written anywhere.
   Works on Windows PowerShell 5.1 and PowerShell 7; needs nothing installed.
 
-.PARAMETER Path
+  Request field "Path" (see below):
   The .xlsx file.
 
-.PARAMETER Find
+  Request field "Find" (see below):
   The text to look for (for example an erf number or a surname). Case is ignored. A number is an erf:
   only the key column (-KeyHeader) is searched and must equal it exactly (so erf 12 does not match 120,
   nor a row whose phone or arrears is 12); other text matches anywhere in a cell.
 
-.PARAMETER KeyHeader
+  Request field "KeyHeader" (see below):
   The key column's header (default "Erf"), used for number searches.
 
-.PARAMETER Max
+  Request field "Max" (see below):
   The most matching rows to print (default 10).
 
 .OUTPUTS
   Per sheet with matches: "Sheet: <name>", the header row, then each matching row as "Header: value" pairs.
 #>
-param(
-  [Parameter(Mandatory = $true)][string]$Path,
-  [Parameter(Mandatory = $true)][string]$Find,
-  [string]$KeyHeader = 'Erf',
-  [int]$Max = 10
-)
+$Path = ''; $Find = ''; $KeyHeader = 'Erf'; $Max = 10
 $ErrorActionPreference = 'Stop'
+# The command line carries no inputs (text typed into a command can break out of
+# its quotes): with no parameters the inputs come from the request file Claude
+# wrote with the Write tool (see Read-HandsUpRequest in handsup-find.ps1).
+. (Join-Path $PSScriptRoot 'handsup-find.ps1')
+function Stop-Request([string]$why) { Write-Output "REQUEST ERROR: $why"; exit 2 }
+if ($true) {
+  $req = Read-HandsUpRequest 'xlsx-lookup'
+  if (-not $req.Ok) { Stop-Request $req.Error }
+  $d = $req.Data
+  $Path = [string]$d.path; $Find = [string]$d.find
+  if ($d.keyHeader) { $KeyHeader = [string]$d.keyHeader }
+  if ($d.max) { $Max = [int]$d.max }
+  if (-not (Test-RequestPath $Path)) { Stop-Request 'path must be a full path to the register' }
+  if ($Find.Length -lt 1 -or $Find.Length -gt 100 -or $Find -match '[\x00-\x1F]') { Stop-Request 'find must be 1 to 100 characters with no control characters' }
+  if ($Max -lt 1 -or $Max -gt 50) { Stop-Request 'max must be 1 to 50' }
+}
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
