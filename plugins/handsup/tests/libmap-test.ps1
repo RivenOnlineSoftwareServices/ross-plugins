@@ -580,6 +580,22 @@ foreach ($f in $texts) {
 }
 Check "no SKILL.md or template puts an input in a command line ($($bad.Count) found: $($bad -join ' || '))" ($bad.Count -eq 0)
 
+# Codex PR #6 round 5, P2: wherever a fixed command is given, a failed run (LAUNCH ERROR, REQUEST ERROR, nonzero exit) must
+# be reported with the exact error line and never read as "no changes", "no results" or "done".
+$noRule = @()
+foreach ($f in $texts) {
+    $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8
+    if ($t -notmatch '-EncodedCommand ') { continue }
+    $leaf = Split-Path $f -Leaf
+    if ($t -notmatch 'LAUNCH ERROR' -or $t -notmatch 'REQUEST ERROR' -or $t -notmatch 'nonzero' -or $t -notmatch 'did not run' -or $t -notmatch 'never infer') { $noRule += $leaf; continue }
+    # One rule sentence per command in start, letter and the wiki template (setup states it once and refers to it).
+    $cmds = [regex]::Matches($t, '`powershell [^`]*-EncodedCommand [^`]+`').Count
+    $rules = [regex]::Matches($t, 'never infer "no changes"').Count
+    if ($leaf -notmatch '^setup' -and $rules -lt $cmds) { $noRule += "$leaf ($cmds commands, $rules rule sentences)" }
+    if ($leaf -match '^setup') { $refs = [regex]::Matches($t, 'see the rule at the top').Count; if ($refs -lt $cmds) { $noRule += "$leaf ($cmds commands, $refs references)" } }
+}
+Check "every fixed command carries the failed-run rule ($($noRule -join ', '))" ($noRule.Count -eq 0)
+
 # Codex PR #6 round 1, item 1: the scratch-root guard normalises first, then refuses a drive root, a share root, or a folder this test did not create.
 $guard = Join-Path $Root 'guard-root'
 New-Item -ItemType Directory -Force $guard | Out-Null
