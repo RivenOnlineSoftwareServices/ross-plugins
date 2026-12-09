@@ -50,7 +50,7 @@ $scheme = Get-OneLine ([string]$cfg.schemeName)
 $wiki = if ($cfg.privateWiki) { [string]$cfg.privateWiki } else { Join-Path $ws.Path 'Wiki' }
 # A relative privateWiki setting belongs to the workspace, never to the folder the chat runs in
 # (Gemini PR #7 class sweep B6); the Stop hook reports a setting that cannot be placed at all.
-if ($wiki -notmatch '^([A-Za-z]:[\\/]|[\\/]{2})' -and $wiki -notmatch '^[A-Za-z]:' -and -not $wiki.StartsWith('~')) { $wiki = Join-Path $ws.Path $wiki }
+if ($wiki -notmatch '^[\\/]' -and $wiki -notmatch '^[A-Za-z]:' -and -not $wiki.StartsWith('~')) { $wiki = Join-Path $ws.Path $wiki }
 
 # Settings (handsup.json "settings", changed with /handsup:settings).
 # autoStart: greet = briefing plus a greeting in Claude's first reply; quiet =

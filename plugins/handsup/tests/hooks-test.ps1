@@ -93,8 +93,11 @@ function Transcript($calls, $fileName = 't.jsonl') {
             # record with isMeta true whose text starts "Stop hook feedback:" and names the hook command.
             # note = 'other' is another hook's feedback (it does not hold this hook's text).
             if ($batch.Count) { $lines.Add((@{ type = 'assistant'; message = @{ content = $batch } } | ConvertTo-Json -Depth 8 -Compress)); $batch = @() }
+            # note = 'quote' is another hook's own feedback that QUOTES this hook's token in its reason.
             $why = if ($c.note -eq 'other') { 'Turn-end BLOCKED - something else' } else { 'HandsUp stop-check: you changed files ...' }
-            $lines.Add((@{ type = 'user'; isMeta = $true; message = @{ role = 'user'; content = "Stop hook feedback:`n[powershell stop-check.ps1]: $why" } } | ConvertTo-Json -Depth 8 -Compress))
+            $cmd = 'powershell stop-check.ps1'
+            if ($c.note -eq 'quote') { $cmd = 'bash other-gate.sh'; $why = 'refused; the last block said "HandsUp stop-check: you changed files"' }
+            $lines.Add((@{ type = 'user'; isMeta = $true; message = @{ role = 'user'; content = "Stop hook feedback:`n[$cmd]: $why" } } | ConvertTo-Json -Depth 8 -Compress))
         } elseif ($c.type -eq 'tool_result') {
             if ($batch.Count) { $lines.Add((@{ type = 'assistant'; message = @{ content = $batch } } | ConvertTo-Json -Depth 8 -Compress)); $batch = @() }
             $lines.Add((@{ type = 'user'; message = @{ content = @($c) } } | ConvertTo-Json -Depth 8 -Compress))
@@ -463,7 +466,11 @@ Check "a log.md reached through '..' written last covers the work" (-not (Stop-R
 Check "a '..' path that leaves the workspace's log.md for letters is real work (alone)" ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'log.md\..\letters\c.docx') 'R4'), (OkFor 'R4')) @{}) -match 'block')
 Check "a '..' path that leaves Wiki\memory for letters is real work (alone)" ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'Wiki\memory\..\..\letters\c.docx') 'R6')) @{}) -match 'block')
 # Gemini PR #7 item 3: a '..' path that cannot be resolved fails closed (counts as work), never as a bookkeeping file.
-Check "an unresolvable '..' path under Wiki\memory is work, not bookkeeping" ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'Wiki\memory\..\..\letters\note.txt:stream') 'R7')) @{}) -match 'block')
+Check "a '..' path to a named stream under Wiki\memory is work, not bookkeeping" ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'Wiki\memory\..\..\letters\note.txt:stream') 'R7')) @{}) -match 'block')
+# Codex PR #8 round 1, P3: a '..' path that cannot be resolved at all (over the 32,767-character Windows limit)
+# would land on log.md if it could be: it fails closed and is not logging.
+$longDots = Join-Path $ws ('Wiki\memory\' + ('a' * 40000) + '\..\..\..\log.md')
+Check "an unresolvable '..' path that would reach log.md is not logging (blocks)" ((Stop-Run @($prompt1, (PathCall $longDots 'R7b'), (OkFor 'R7b')) @{}) -match 'block')
 # Gemini PR #7 item 2: a hook cwd with forward slashes still anchors relative paths.
 $wsFwd = $ws.Replace([string][char]92, '/')
 $tf = Transcript @($prompt1, $letter, (PathCall 'log.md' 'R8'), (OkFor 'R8')) 'fwd.jsonl'
@@ -548,8 +555,53 @@ Check 'a tool call on a line over 2 MB is work (blocks)' ((Stop-Run @($prompt1, 
 $bigRes = @(1..30 | ForEach-Object { @{ type = 'tool_result'; tool_use_id = "X$_"; content = ((('y' * 60) + '<' + "`n") * 16000) } })
 $tl = @(Lines (@($prompt1) + $bigRes + @($letter, (PathCall (Join-Path $ws 'log.md') 'S7'), (OkFor 'S7'))) 's7.jsonl' | ForEach-Object { $_.Replace('<', ([string][char]92 + 'u003c')) })
 Check 'fixture: the large results hold \u escapes' ((($tl -join '').Contains('\u003c')) -and ($tl | Measure-Object -Property Length -Sum).Sum -gt 25MB)
-$sw = [Diagnostics.Stopwatch]::StartNew(); $o7 = Run-Lines $tl 's7b.jsonl'; $secs = $sw.Elapsed.TotalSeconds
-Check ("30 MB of escaped results is read well inside the 15-second limit ({0:N1} s) and the log counts" -f $secs) ($secs -lt 10 -and -not $o7.Trim())
+$t7 = Join-Path $Root 's7b.jsonl'; Set-Content $t7 $tl -Encoding UTF8
+$sw = [Diagnostics.Stopwatch]::StartNew(); $o7 = (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $t7; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out; $secs = $sw.Elapsed.TotalSeconds
+Check ("30 MB of escaped results: the whole hook run takes {0:N1} s (under 10) and the log counts" -f $secs) ($secs -lt 10 -and -not $o7.Trim())
+# Codex PR #8 round 1: one single 40 MB line, timed as a whole hook run.
+$one = @{ type = 'tool_result'; tool_use_id = 'X99'; content = ('z' * 40000000) }
+$t8 = Transcript @($prompt1, $one, $letter, (PathCall (Join-Path $ws 'log.md') 'S8'), (OkFor 'S8')) 's8.jsonl'
+$sw = [Diagnostics.Stopwatch]::StartNew(); $o8 = (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $t8; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out; $secs = $sw.Elapsed.TotalSeconds
+Check ("one 40 MB line: the whole hook run takes {0:N1} s (under 10) and the log counts" -f $secs) ($secs -lt 10 -and -not $o8.Trim())
+
+# Codex PR #8 round 1: the fallback when the transcript cannot be read whole. The budget can only be LOWERED
+# (HANDSUP_TEST_BUDGET_MS) to force it.
+$env:HANDSUP_TEST_BUDGET_MS = '1'
+Check 'out of time, no block yet this stop: one nudge, even with no work read' ((Stop-Run @($prompt1) @{}) -match 'block')
+Check 'out of time in the continuation after a block: passes (never loops)' (-not (Stop-Run @($prompt1, $letter, $blockNote) @{} $null $true).Trim())
+Remove-Item Env:HANDSUP_TEST_BUDGET_MS
+$env:HANDSUP_TEST_BUDGET_MS = '99999999'
+Check 'a large test budget cannot raise the limit (a normal run still passes)' (-not (Stop-Run @($prompt1, $read) @{}).Trim())
+Remove-Item Env:HANDSUP_TEST_BUDGET_MS
+$okLines = Lines @($prompt1) 'p1.jsonl'
+Check 'a line that is not JSON before the end makes the transcript unreadable: one nudge' ((Run-Lines (@('{"type":"assistant","message":{broken') + $okLines) 'bad1.jsonl') -match 'block')
+Check 'a half-written LAST line is tolerated (no work: passes)' (-not (Run-Lines ($okLines + '{"type":"assistant","mess') 'bad2.jsonl').Trim())
+Check 'another hook''s feedback that quotes this hook''s token is not counted as a block (blocks)' ((Stop-Run @($prompt1, $letter, @{ type = 'block_note'; note = 'quote' }, @{ type = 'block_note'; note = 'quote' }) @{}) -match 'block')
+# A private wiki that is a link (junction) into the library: its "bookkeeping" files are library work.
+$jLib = Join-Path $lib 'wiki-data'; New-Item -ItemType Directory -Force -Path (Join-Path $jLib 'memory') | Out-Null
+$jWiki = Join-Path $Root 'wiki-link'
+if (-not (Test-Path -LiteralPath $jWiki)) { New-Item -ItemType Junction -Path $jWiki -Target $jLib | Out-Null }
+Check 'fixture: the wiki link is a junction' ([bool]((Get-Item -LiteralPath $jWiki -Force).Attributes -band [IO.FileAttributes]::ReparsePoint))
+Check 'a wiki bookkeeping file reached through a junction is work (blocks)' ((Stop-Run @($prompt1, (PathCall (Join-Path $jWiki 'memory\notes.md') 'S9')) @{} $jWiki) -match 'block')
+Check 'the same file in a plain wiki folder is bookkeeping (passes)' (-not (Stop-Run @($prompt1, (PathCall (Join-Path $ws 'Wiki\memory\notes.md') 'S10')) @{}).Trim())
+
+# Gemini PR #8 finder items.
+Check 'a private wiki setting starting with one slash ("\Wiki") is a broken setting' ((Stop-Run @($prompt1, $letter) @{} '\Wiki2') -match 'not a full folder path')
+# Item 4: a relative private wiki belongs to the WORKSPACE, also in a chat that runs in the library.
+Write-Cfg @{} $lib 'Wiki2'
+$inLib2 = Join-Path $lib '02 Finance'
+$tw1 = Transcript @($prompt1, (PathCall (Join-Path $ws 'Wiki2\state.md') 'G1')) 'g1.jsonl'
+Check 'library chat: the workspace''s relative wiki state.md is bookkeeping (passes)' (-not (Run-Hook 'stop-check.ps1' (@{ cwd = $inLib2; transcript_path = $tw1; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out.Trim())
+$tw2 = Transcript @($prompt1, (PathCall (Join-Path $inLib2 'Wiki2\state.md') 'G2')) 'g2.jsonl'
+Check 'library chat: a Wiki2\state.md under the library folder is work (blocks)' ((Run-Hook 'stop-check.ps1' (@{ cwd = $inLib2; transcript_path = $tw2; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
+Write-Cfg @{} $lib
+# Item 5: "log.md:$DATA" (one colon) is a NAMED stream called $DATA, not the file: not logging.
+Check 'log.md:$DATA (a named stream) is not logging (blocks)' ((Stop-Run @($prompt1, $letter, (PathCall ($lp + ':$DATA') 'G3'), (OkFor 'G3')) @{}) -match 'block')
+# Item 6: three leading slashes fail closed instead of being read as relative.
+Check 'a path starting with three backslashes is not logging (blocks)' ((Stop-Run @($prompt1, $letter, (PathCall ('\\\' + 'log.md') 'G4'), (OkFor 'G4')) @{}) -match 'block')
+# Item 7: the forward-slash cwd is really recognised (unlogged relative work blocks there).
+$tf2 = Transcript @($prompt1, (PathCall 'letters\b.docx' 'G5')) 'fwd2.jsonl'
+Check 'a forward-slash hook cwd: unlogged relative work blocks (the workspace is recognised)' ((Run-Hook 'stop-check.ps1' (@{ cwd = $wsFwd; transcript_path = $tf2; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
 # Codex PR #7 round 2, P3: a blank result above means "passed", never "the hook failed": Run-Hook merges stderr into
 # the output and records every nonzero exit, so say here, next to the 0.3.1 cases, that none has failed so far.
 Check "every hook run up to the 0.3.1 cases exited 0 ($($badExit -join '; '))" ($badExit.Count -eq 0)

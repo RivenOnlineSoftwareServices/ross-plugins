@@ -17,7 +17,8 @@ function Get-NormalPath([string]$p, [string]$base = $script:HandsUpBase) {
     #     paths and the workspace for a private wiki setting; '' means "must already be full").
     #     "\x" takes the base's drive. "C:x" (a drive's own current folder), "~" and anything
     #     that cannot be anchored fail closed.
-    #   - The default stream (":$DATA", "::$DATA") is dropped; any other ":stream" fails closed.
+    #   - The default stream ("::$DATA") is dropped; any other ":stream" (also "x:$DATA", a named
+    #     stream called $DATA) fails closed. Three or more leading slashes fail closed.
     #   - An 8.3 short name (SCHEME~1) cannot be matched to its long name without the disk: fails closed.
     #   - "." and ".." are resolved, and the trailing dots and spaces Windows drops from every
     #     name when it opens a file are dropped. Any error (a path too long) fails closed.
@@ -26,7 +27,7 @@ function Get-NormalPath([string]$p, [string]$base = $script:HandsUpBase) {
     $fail = '?' + $q.ToLowerInvariant()
     # Extended and device paths keep their own rules (no trailing-dot trimming, no ".."), so
     # they cannot be reduced to ordinary paths safely (Codex PR #7 round 5): fail closed.
-    if ($q -match '^\\\\[?.]') { return $fail }
+    if ($q -match '^\\\\[?.]' -or $q -match '^\\\\\\') { return $fail }
     if ($q.StartsWith('~') -or $q -match '^[A-Za-z]:(?!\\)') { return $fail }
     $b = ([string]$base).Replace('/', '\')
     if ($q -match '^\\(?!\\)') {
@@ -34,7 +35,7 @@ function Get-NormalPath([string]$p, [string]$base = $script:HandsUpBase) {
     } elseif ($q -notmatch '^([A-Za-z]:\\|\\\\[^\\])') {
         if ($b -match '^([A-Za-z]:\\|\\\\[^\\])') { $q = $b.TrimEnd('\') + '\' + $q } else { return $fail }
     }
-    $q = $q -replace '(?i)::?\$DATA$', ''
+    $q = $q -replace '(?i)::\$DATA$', ''
     if ($q.IndexOf(':', 2) -ge 0) { return $fail }
     if ($q -match '~\d+(\.[^\\.]{1,3})?(\\|$)') { return $fail }
     try { $q = [IO.Path]::GetFullPath($q) } catch { return $fail }

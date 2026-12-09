@@ -24,6 +24,17 @@
 # calls (names, file paths, shell commands).
 
 $ErrorActionPreference = 'SilentlyContinue'
+# The whole hook runs on one budget (Claude Code stops it at 15 seconds): the transcript walk
+# gives up at $walkLimit seconds, counted from the process start (Codex PR #8 round 1).
+$hookClock = [Diagnostics.Stopwatch]::StartNew()
+# Counted from the PROCESS start, so PowerShell's own start-up is inside the budget (Gemini PR #8
+# item 3); 8 seconds leaves room for one last large line and the reply inside Claude Code's 15.
+$startedAgo = 0
+try { $startedAgo = [Math]::Max(0, ((Get-Date) - (Get-Process -Id $PID).StartTime).TotalSeconds) } catch { $startedAgo = 0 }
+$walkLimit = 8 - $startedAgo
+# Tests may only LOWER the budget (to force the fallback); nothing can raise it.
+$testBudget = $env:HANDSUP_TEST_BUDGET_MS -as [double]
+if ($testBudget -gt 0 -and ($testBudget / 1000) -lt $walkLimit) { $walkLimit = $testBudget / 1000 }
 . (Join-Path $PSScriptRoot 'handsup-find.ps1')
 . (Join-Path $PSScriptRoot 'launcher.ps1')   # the fixed launcher commands the skills ship (the read-only exception below)
 $tok = 'HandsUp stop-check:'
@@ -51,6 +62,9 @@ if (-not $logOn) { exit 0 }
 # handled like a read failure further down (one nudge).
 $tp = [string]$inp.transcript_path
 $unreadable = (-not $tp -or -not (Test-Path -LiteralPath $tp))
+# A transcript over 100 MB could not be read inside the budget on a slow laptop (about 20 ms
+# per MB measured on Windows PowerShell 5.1): it is not read at all, and counts as unreadable.
+if (-not $unreadable) { try { if ((Get-Item -LiteralPath $tp -ErrorAction Stop).Length -gt 100MB) { $unreadable = $true } } catch { $unreadable = $true } }
 
 $wsKey = if ($ws) { Get-NormalPath $ws.Path } else { '' }
 # The library must be a full path ('' base): "C:lib", "\lib" or "lib" cannot be placed reliably.
@@ -59,6 +73,7 @@ $logKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'log.md') } else { '' }
 # Only the workspace's own tasks.md is exempt (a nested tasks.md is a real file).
 $tasksKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'tasks.md') } else { '' }
 # The skills' request file (Read-HandsUpRequest): writing it is part of running a read-only script.
+$handsKey = Get-NormalPath (Join-Path $env:USERPROFILE 'HandsUp') ''
 $requestKey = Get-NormalPath (Join-Path (Join-Path $env:USERPROFILE 'HandsUp') 'request.json') ''
 # The private wiki: only the bookkeeping files the logging step itself writes
 # (log.md, state.md, index.md, tasks.md directly in it, and anything under its
@@ -66,7 +81,11 @@ $requestKey = Get-NormalPath (Join-Path (Join-Path $env:USERPROFILE 'HandsUp') '
 # page such as projects\plan.md) is work. If the wiki path equals, contains or
 # sits inside the library path, nothing is exempt: every edit counts.
 # A relative privateWiki setting belongs to the workspace, never to the folder the chat runs in.
-$wikiKey = if ($ws) { Get-NormalPath $(if ($ws.Config.privateWiki) { [string]$ws.Config.privateWiki } else { Join-Path $ws.Path 'Wiki' }) $ws.Path } else { '' }
+# A setting that starts with a single slash ("\Wiki") names no drive and no workspace folder: it is
+# a broken setting ('' base, so it fails closed), as session-brief also treats it (Gemini PR #8 item 2).
+$pw = if ($ws -and $ws.Config.privateWiki) { [string]$ws.Config.privateWiki } else { '' }
+$wikiBase = if ($pw -match '^[\\/](?![\\/])') { '' } else { [string]$ws.Path }
+$wikiKey = if ($ws) { Get-NormalPath $(if ($pw) { $pw } else { Join-Path $ws.Path 'Wiki' }) $wikiBase } else { '' }
 # A library or private wiki setting that cannot be keyed (Get-NormalPath's "?") is a broken
 # setting: where work lands is unknown, so any edit counts as work and gets one fixed nudge
 # per turn that names the setting (Codex PR #7 round 4, Gemini class sweep B6).
@@ -74,6 +93,26 @@ $badCfg = [bool]($ws -and ($libKey.StartsWith('?') -or $wikiKey.StartsWith('?'))
 $wikiExempt = [bool]$wikiKey
 if ($wikiKey -and $libKey -and ($wikiKey -eq $libKey -or $wikiKey.StartsWith($libKey + '\') -or $libKey.StartsWith($wikiKey + '\'))) { $wikiExempt = $false }
 $wikiBook = @('log.md', 'state.md', 'index.md', 'tasks.md')
+function Test-NoLink([string]$file, [string]$root) {
+    # True only when neither the file nor any folder from it up to $root (included) is a link
+    # (a junction, symbolic link or mount point: a reparse point). A bookkeeping exemption is
+    # given only to a file reached without one, so a wiki or workspace that is really a link into
+    # the library can never make library work look like bookkeeping (Codex PR #8 round 1). Both
+    # are canonical keys and $file sits under $root. A path that does not exist yet has no link.
+    $d = $file
+    while ($d) {
+        try {
+            if ([IO.File]::Exists($d) -or [IO.Directory]::Exists($d)) {
+                if (([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+            }
+        } catch { return $false }
+        if ($d -eq $root) { return $true }
+        $up = [IO.Path]::GetDirectoryName($d)
+        if (-not $up -or $up -eq $d) { return $false }
+        $d = $up.TrimEnd('\')
+    }
+    return $false
+}
 function Test-WikiBookkeeping([string]$p) {
     # True for a bookkeeping file of the private wiki (see above); false for everything else.
     if (-not $wikiExempt -or -not $p.StartsWith($wikiKey + '\')) { return $false }
@@ -150,8 +189,9 @@ function Test-ReadOnly([string]$cmd) {
 # a call or a result. The reader is .NET's JavaScriptSerializer with no length limit
 # (ConvertFrom-Json in Windows PowerShell 5.1 refuses lines over 2 MB) and keys
 # compared case-sensitively, as JSON's are. Measured on 5.1: about 20 ms per MB of
-# transcript. If the walk still runs past $walkLimit seconds it stops and the
-# transcript is treated as unreadable: one nudge, never a silent pass.
+# transcript. If the walk runs past $walkLimit seconds (counted from the hook's start), or a
+# line that is not JSON is followed by another line (only a half-written LAST line is
+# expected), the transcript is unreadable: see the fallback after the walk.
 $k = 0; $lastLog = -1; $lastWork = -1; $turnStart = 0; $blocks = 0
 # Tool ids are case-sensitive: an ordinal dictionary, not PowerShell's case-blind hashtable.
 $pendingLog = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
@@ -161,30 +201,42 @@ try {
     $js = New-Object System.Web.Script.Serialization.JavaScriptSerializer
     $js.MaxJsonLength = [int]::MaxValue; $js.RecursionLimit = 1000
 } catch { $js = $null }   # PowerShell 7 has no System.Web.Extensions: ConvertFrom-Json there (no 2 MB limit)
-$walkLimit = 10; $clock = [Diagnostics.Stopwatch]::StartNew()
+$badLine = $false
+# Only this hook's own feedback counts as one of its blocks: Claude Code writes it as a line
+# "[<the hook's command>]: <its reason>", and this hook's command runs stop-check.ps1 and every
+# reason it gives starts with $tok. Another hook's feedback that merely quotes $tok is not
+# counted (Codex PR #8 round 1).
+$ownFeedback = '(?m)^\[[^\]\r\n]*stop-check\.ps1[^\]\r\n]*\]: ' + [regex]::Escape($tok)
 # Opening or reading the transcript can fail even after Test-Path succeeded (a
 # lock, an access change, the file removed). That is not proof that no work
 # happened, so it is treated as work (one nudge) and never as an error exit.
 try {
 if (-not $unreadable) {
 foreach ($line in [IO.File]::ReadLines($tp)) {
-    if ($clock.Elapsed.TotalSeconds -gt $walkLimit) { $unreadable = $true; break }
+    if ($hookClock.Elapsed.TotalSeconds -gt $walkLimit) { $unreadable = $true; break }
+    # A line that is not JSON may only be the last one (still being written). Any later line
+    # makes the transcript unreadable: what that line held is unknown (Codex PR #8 round 1).
+    if ($badLine) { $unreadable = $true; break }
     if (-not $line) { continue }
-    # A line that is not JSON (a half-written last line) says nothing about work.
-    $o = $null; try { $o = if ($js) { $js.DeserializeObject($line) } else { $line | ConvertFrom-Json } } catch { continue }
+    $o = $null; try { $o = if ($js) { $js.DeserializeObject($line) } else { $line | ConvertFrom-Json } } catch { $badLine = $true; continue }
     if (-not $o) { continue }
+    # Records other than Claude's calls and the person's side (progress, snapshots, summaries) are
+    # skipped before anything else is read from them (Gemini PR #8 item 3: per-line cost).
+    $rt = $o.type
+    if ($rt -cne 'user' -and $rt -cne 'assistant') { continue }
     $mc = $o.message.content
     $items = @($mc)
-    if ($o.type -ceq 'user') {
-        $results = @(if ($mc -isnot [string]) { $items | Where-Object { $_.type -ceq 'tool_result' } })
+    if ($rt -ceq 'user') {
+        $results = New-Object System.Collections.Generic.List[object]
+        if ($mc -isnot [string]) { foreach ($it in $items) { if ($it.type -ceq 'tool_result') { $results.Add($it) } } }
         if ($results.Count -eq 0) {
             # A prompt or hook feedback. Claude Code writes Stop-hook feedback as a user
             # record with isMeta true whose text starts "Stop hook feedback:"; a block of
             # this hook also holds $tok. Any other meta record is ignored; a record without
             # isMeta is a real prompt and starts a new turn (user text that merely holds
             # $tok is a prompt, never a block).
-            $txt = if ($mc -is [string]) { $mc } else { ($items | ForEach-Object { if ($_.type -ceq 'text') { [string]$_.text } }) -join "`n" }
-            if ($o.isMeta -eq $true) { if ($txt.StartsWith('Stop hook feedback:') -and $txt.Contains($tok)) { $blocks++ } }
+            $txt = if ($mc -is [string]) { $mc } else { $tl = New-Object System.Collections.Generic.List[string]; foreach ($it in $items) { if ($it.type -ceq 'text') { $tl.Add([string]$it.text) } }; $tl -join "`n" }
+            if ($o.isMeta -eq $true) { if ($txt.StartsWith('Stop hook feedback:') -and $txt -cmatch $ownFeedback) { $blocks++ } }
             else { $blocks = 0; $turnStart = $k }
             continue
         }
@@ -223,8 +275,8 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
             # logging: that case is reported on its own below ($ws.Misconfigured).
             if (-not $p -or $p.StartsWith('?')) { $lastWork = $k }
             elseif ($libKey -and ($p -eq $libKey -or $p.StartsWith($libKey + '\'))) { $lastWork = $k }
-            elseif ($p -eq $logKey) { if ($c.id) { $pendingLog[[string]$c.id] = $k } else { $lastWork = $k } }
-            elseif ($p -eq $tasksKey -or $p -eq $requestKey -or (Test-WikiBookkeeping $p)) { continue }
+            elseif ($p -eq $logKey) { if ($c.id -and (Test-NoLink $p $wsKey)) { $pendingLog[[string]$c.id] = $k } else { $lastWork = $k } }
+            elseif (($p -eq $tasksKey -and (Test-NoLink $p $wsKey)) -or ($p -eq $requestKey -and (Test-NoLink $p $handsKey)) -or ((Test-WikiBookkeeping $p) -and (Test-NoLink $p $wikiKey))) { continue }
             else { $lastWork = $k }
         } elseif ($shellTools -contains $tool) {
             # This is a HandsUp chat: any shell command that is not plainly
@@ -237,7 +289,14 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
 }
 }
 } catch { $unreadable = $true }
-if ($unreadable) { $k++; $lastWork = $k }
+if ($unreadable) {
+    # The chat could not be read whole (missing, locked, too large, too slow, or a line that is
+    # not JSON before the end), so its turn and blocks are unknown and nothing read is trusted.
+    # Bounded: in the continuation after a block (stop_hook_active) it passes, so it never
+    # loops; otherwise it is one nudge, never a silent pass (Codex PR #8 round 1).
+    if ($active) { exit 0 }
+    $blocks = 0; $turnStart = 0; $lastLog = -1; $k++; $lastWork = $k
+}
 
 function Send-Block([string]$reason) { @{ decision = 'block'; reason = "$tok $reason" } | ConvertTo-Json -Compress | Write-Output }
 
