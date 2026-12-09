@@ -154,10 +154,18 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
         # holds $tok is a prompt, never a block).
         $u = $null; try { $u = $line | ConvertFrom-Json } catch { continue }
         $mc = $u.message.content
-        $txt = if ($mc -is [string]) { $mc } else { (@($mc) | ForEach-Object { if ($_.type -eq 'text') { [string]$_.text } }) -join "`n" }
-        if ($u.isMeta -eq $true) { if ($txt.StartsWith('Stop hook feedback:') -and $txt.Contains($tok)) { $blocks++ } }
-        else { $blocks = 0; $turnStart = $k }
-        continue
+        # Decided on the PARSED record, not its spelling (Codex PR #7 round 1): a record with
+        # any tool_result item is a tool result however its JSON is spaced, and goes on to
+        # the result handling below; it never starts a turn or resets the block count.
+        $hasResult = ($mc -isnot [string]) -and (@(@($mc) | Where-Object { $_.type -eq 'tool_result' }).Count -gt 0)
+        # Only a record whose own type is "user" is a prompt: an assistant tool call whose input
+        # merely holds "type":"user" is a call and goes on to the call handling (Gemini PR #7 item 4).
+        if ($u.type -eq 'user' -and -not $hasResult) {
+            $txt = if ($mc -is [string]) { $mc } else { (@($mc) | ForEach-Object { if ($_.type -eq 'text') { [string]$_.text } }) -join "`n" }
+            if ($u.isMeta -eq $true) { if ($txt.StartsWith('Stop hook feedback:') -and $txt.Contains($tok)) { $blocks++ } }
+            else { $blocks = 0; $turnStart = $k }
+            continue
+        }
     }
     if (-not $isCall) {
         # A line with only tool results is parsed only when it may answer a
@@ -189,6 +197,8 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
             # NotebookEdit names its file in notebook_path, the others in file_path.
             $p = Get-NormalPath $(if ($c.input.file_path) { [string]$c.input.file_path } else { [string]$c.input.notebook_path })
             if (-not $p) { continue }
+            # A path that could not be resolved (Get-NormalPath's "?" key) might be anywhere: work.
+            if ($p.StartsWith('?')) { $lastWork = $k; continue }
             # Inside the library is decided FIRST: any edit there is work, even the
             # workspace log.md when the library is (or contains) the workspace.
             # Only then do the log and bookkeeping exemptions apply.

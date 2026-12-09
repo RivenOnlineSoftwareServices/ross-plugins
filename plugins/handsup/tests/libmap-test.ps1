@@ -531,7 +531,9 @@ Test-Launch 'two user entries (ambiguous)' $pf 'LAUNCH ERROR: \S.{5,}' 92 'RAN'
 $pf = New-Profile 'relative'
 [void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
 Set-InstallRecord $pf @(@{ scope = 'user'; installPath = '.claude\plugins\cache\ross\handsup\0.2.3'; version = '0.2.3' })
-Test-Launch 'a relative installPath' $pf 'LAUNCH ERROR: installPath is not a drive path' 92 'RAN'
+# Run from the profile folder, the relative path resolves into the real cache, where a runnable copy sits: stage 1
+# passes it on (it is inside the cache) and stage 2 refuses any installPath that is not a drive path, so nothing runs.
+Test-Launch 'a relative installPath from the profile folder (a runnable copy at that path): stage 2 refuses, nothing runs' $pf 'LAUNCH ERROR: installPath is not a drive path' 92 'RAN'
 # 0.3.1 (finder item 8): the same relative installPath from another folder that holds the same relative tree
 # resolves outside the profile's cache, so stage 1 refuses it (93) and the other folder's copy never runs.
 $otherCwd = Join-Path $savedRoot 'prof-relative-cwd'
@@ -645,7 +647,7 @@ foreach ($neg in @(($okCmd + " 'C:\evil'"), ($okCmd + ' C:\evil'), ($okCmd + ' e
 }
 # 0.3.1 (finder item 8): a fenced shell block with a <placeholder> asks Claude to type an input into a command line.
 function Get-FencedPlaceholder([string]$t) {
-    foreach ($m in [regex]::Matches($t, '(?ms)^[ \t]*```[ \t]*(powershell|pwsh|ps1|bash|sh|shell|cmd|console)[ \t]*\r?\n(.*?)^[ \t]*```')) {
+    foreach ($m in [regex]::Matches($t, '(?ims)^[ \t]*```[ \t]*(powershell|pwsh|ps1|bash|sh|shell|cmd|console)[ \t]*\r?\n(.*?)^[ \t]*```')) {
         $ph = [regex]::Match($m.Groups[2].Value, '<[A-Za-z][^<>\r\n]*>')
         if ($ph.Success) { "$($m.Groups[1].Value): $($ph.Value)" }
     }
@@ -653,6 +655,7 @@ function Get-FencedPlaceholder([string]$t) {
 $fence = [string][char]96 * 3
 Check 'sweep checker: a fenced powershell block with <library> is caught' (@(Get-FencedPlaceholder ("x`n${fence}powershell`r`n& run '<library>'`r`n${fence}`n")).Count -eq 1)
 Check 'sweep checker: a fenced bash block with <file> is caught' (@(Get-FencedPlaceholder ("${fence}bash`ncat <file>`n${fence}")).Count -eq 1)
+Check 'sweep checker: a fenced PowerShell (capitalised) block with <library> is caught' (@(Get-FencedPlaceholder ("${fence}PowerShell`nrun <library>`n${fence}")).Count -eq 1)
 Check 'sweep checker: a fenced text block with <name> is not a command' (@(Get-FencedPlaceholder ("${fence}text`nDear <name>`n${fence}")).Count -eq 0)
 foreach ($f in $texts) {
     $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8

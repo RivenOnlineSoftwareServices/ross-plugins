@@ -16,9 +16,14 @@ function Get-NormalPath([string]$p) {
     if (-not $p) { return '' }
     $q = $p.Replace('/', '\')
     try {
-        if (-not [IO.Path]::IsPathRooted($q) -and $script:HandsUpBase) { $q = [IO.Path]::Combine([string]$script:HandsUpBase, $q) }
+        # The base may use forward slashes too (a hook cwd of "C:/x/ws"): turned back before joining.
+        if (-not [IO.Path]::IsPathRooted($q) -and $script:HandsUpBase) { $q = [IO.Path]::Combine(([string]$script:HandsUpBase).Replace('/', '\'), $q) }
         if ($q -match '^([A-Za-z]:\\|\\\\)') { $q = [IO.Path]::GetFullPath($q) }
-    } catch { }
+    } catch {
+        # Fails closed (Gemini PR #7 item 3): a path with "." or ".." steps that cannot be resolved
+        # (too long, a stream name) gets a key no folder key can match; the Stop hook counts it as work.
+        if ($q -match '(^|\\)\.{1,2}(\\|$)') { return '?' + $q.ToLowerInvariant() }
+    }
     return $q.TrimEnd('\').ToLowerInvariant()
 }
 

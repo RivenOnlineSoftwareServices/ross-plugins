@@ -441,9 +441,18 @@ Check 'a user prompt that mentions tool_use or tool_result is still a turn bound
 # 0.3.1 (finder item 1): a prompt that is exactly the word puts the LITERAL "tool_use" / "tool_result" (quotes included) in its JSON line.
 foreach ($w in @('tool_use', 'tool_result')) {
     $tp = Transcript @($prompt1, $letter, $blockNote, $blockNote, @{ type = 'user_text'; text = $w }, $letter) "lit-$w.jsonl"
-    Check "fixture: the prompt line holds the literal `"$w`"" ((Get-Content -LiteralPath $tp -Raw).Contains('"' + $w + '"'))
+    Check "fixture: the prompt record itself holds the literal `"$w`"" (@(Get-Content -LiteralPath $tp | Where-Object { $_.Contains('"type":"user"') -and $_.Contains('"content":"' + $w + '"') }).Count -eq 1)
     Check "a prompt whose JSON holds the literal `"$w`" is still a turn boundary (blocks again)" ((Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tp; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
 }
+
+# Codex PR #7 round 1: a REAL tool result written with other JSON spacing stays a result. After two blocks it must
+# not start a turn (which would reset the count and block a third time).
+$spaced = '{"type":"user","message":{"content":[{"type": "tool_result","tool_use_id":"x9","content":"ok"}]}}'
+$t1 = Transcript @($prompt1, $letter, $blockNote, $blockNote) 'sp1.jsonl'; $t2 = Transcript @($letter) 'sp2.jsonl'
+$tsp = Join-Path (Split-Path $t1) 'sp.jsonl'
+Set-Content $tsp (@(Get-Content -LiteralPath $t1) + $spaced + @(Get-Content -LiteralPath $t2)) -Encoding UTF8
+Check 'fixture: the spaced line is a tool result without the compact marker' ($spaced.Contains('"type":"user"') -and -not $spaced.Contains('"type":"tool_result"'))
+Check 'a tool result with spaced JSON after two blocks is not a new turn (passes at the bound)' (-not (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tsp; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out.Trim())
 
 # 0.3.1 (finder item 2): tool paths are compared after resolving '..' and relative paths against the chat's folder.
 function PathCall($p, $id) { @{ type = 'tool_use'; id = $id; name = 'Write'; input = @{ file_path = $p } } }
@@ -451,7 +460,17 @@ function OkFor($id) { @{ type = 'tool_result'; tool_use_id = $id; content = 'ok'
 Check 'a relative letters path is real work (blocks)' ((Stop-Run @($prompt1, (PathCall 'letters\b.docx' 'R1')) @{}) -match 'block')
 Check 'a relative log.md written last covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall 'log.md' 'R2'), (OkFor 'R2')) @{}).Trim())
 Check "a log.md reached through '..' written last covers the work" (-not (Stop-Run @($prompt1, $letter, (PathCall (Join-Path $ws 'letters\..\log.md') 'R3'), (OkFor 'R3')) @{}).Trim())
-Check "a '..' path that leaves the workspace's log.md for letters is real work" ((Stop-Run @($prompt1, $letter, (PathCall (Join-Path $ws 'log.md\..\letters\c.docx') 'R4')) @{}) -match 'block')
+Check "a '..' path that leaves the workspace's log.md for letters is real work (alone)" ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'log.md\..\letters\c.docx') 'R4'), (OkFor 'R4')) @{}) -match 'block')
+Check "a '..' path that leaves Wiki\memory for letters is real work (alone)" ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'Wiki\memory\..\..\letters\c.docx') 'R6')) @{}) -match 'block')
+# Gemini PR #7 item 3: a '..' path that cannot be resolved fails closed (counts as work), never as a bookkeeping file.
+Check "an unresolvable '..' path under Wiki\memory is work, not bookkeeping" ((Stop-Run @($prompt1, (PathCall (Join-Path $ws 'Wiki\memory\..\..\letters\note.txt:stream') 'R7')) @{}) -match 'block')
+# Gemini PR #7 item 2: a hook cwd with forward slashes still anchors relative paths.
+$wsFwd = $ws.Replace([string][char]92, '/')
+$tf = Transcript @($prompt1, $letter, (PathCall 'log.md' 'R8'), (OkFor 'R8')) 'fwd.jsonl'
+Check 'a forward-slash hook cwd: a relative log.md written last covers the work' (-not (Run-Hook 'stop-check.ps1' (@{ cwd = $wsFwd; transcript_path = $tf; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out.Trim())
+# Gemini PR #7 item 4: an assistant tool call whose input holds "type":"user" is still a call (work), not a prompt.
+$odd = @{ type = 'tool_use'; id = 'R9'; name = 'Write'; input = @{ type = 'user'; file_path = (Join-Path $ws 'letters\d.docx') } }
+Check 'a tool call whose input holds "type":"user" is still work (blocks)' ((Stop-Run @($prompt1, $odd) @{}) -match 'block')
 Check "tasks.md reached through '..' alone is bookkeeping" (-not (Stop-Run @($prompt1, (PathCall (Join-Path $ws 'letters\..\tasks.md') 'R5')) @{}).Trim())
 # 0.3.1 (finder item 5): following the CLAUDE.md order (wiki and tasks.md first, log.md last) is never blocked.
 Check 'CLAUDE.md order: letter, wiki page, tasks.md, then log.md last: passes' (-not (Stop-Run @($prompt1, $letter, (WikiCall 'projects\plan.md' 'O1'), (PathCall (Join-Path $ws 'tasks.md') 'O2'), (PathCall (Join-Path $ws 'log.md') 'O3'), (OkFor 'O3')) @{}).Trim())
