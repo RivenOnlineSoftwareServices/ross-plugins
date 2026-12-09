@@ -33,6 +33,8 @@ if (-not $inp) { exit 0 }
 $active = [bool]$inp.stop_hook_active
 
 $cwd = if ($inp.cwd) { [string]$inp.cwd } else { (Get-Location).Path }
+# Relative tool paths are resolved from the chat's own folder (see Get-NormalPath).
+$script:HandsUpBase = $cwd
 $found = @(Find-HandsUpMatches $cwd)
 if ($found.Count -eq 0) { exit 0 }
 # More than one scheme matches (several workspaces name this library): which one
@@ -140,7 +142,10 @@ if (-not $unreadable) {
 foreach ($line in [IO.File]::ReadLines($tp)) {
     $isCall = ($line.IndexOf('"tool_use"') -ge 0)
     $isResult = ($line.IndexOf('"tool_result"') -ge 0)
-    if (-not $isCall -and -not $isResult) {
+    # A user record with no tool_result ITEM is a prompt (or hook feedback) even when
+    # its text holds the words "tool_use" or "tool_result" (0.3.1, finder item 1).
+    $isPrompt = ($line.IndexOf('"type":"user"') -ge 0) -and ($line.IndexOf('"type":"tool_result"') -lt 0)
+    if ($isPrompt -or (-not $isCall -and -not $isResult)) {
         if ($line.IndexOf('"type":"user"') -lt 0) { continue }
         # Only a PARSED user record counts. Claude Code writes Stop-hook feedback as a
         # user record with isMeta true whose text starts "Stop hook feedback:"; a block

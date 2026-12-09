@@ -22,14 +22,16 @@
 
 $script:HandsUpLauncherTemplate = @'
 trap{"LAUNCH ERROR: $_";exit $c}
-$u="$env:USERPROFILE\.claude\plugins"
+$u=[IO.Path]::GetFullPath("$env:USERPROFILE\.claude\plugins")
 $c=91
-$a=([IO.File]::ReadAllText("$u\installed_plugins.json")|ConvertFrom-Json).plugins.'handsup@ross'|?{$_.scope-eq'user'}
+$a=@(([IO.File]::ReadAllText("$u\installed_plugins.json")|ConvertFrom-Json).plugins.'handsup@ross'|?{$_.scope-eq'user'})
 $c=92
-$p=[IO.Path]::GetFullPath($a.installPath)
+if($a.Count-ne1){throw 'install HandsUp once, for the user'}
+$p=[IO.Path]::GetFullPath($a[0].installPath).TrimEnd('\')
 $c=93
 if(!$p.StartsWith("$u\cache\ross\handsup\",5)){throw 'outside'}
 $c=94
+$global:LASTEXITCODE=96
 & "$p\scripts\run.ps1" __NAME__
 exit $LASTEXITCODE
 '@

@@ -438,6 +438,23 @@ Check 'user prompts quoting the hook text start a new turn (earlier real blocks 
 Check 'another hook''s feedback record is not a block of this hook' ((Stop-Run @($prompt1, $letter, $otherNote, $otherNote) @{}) -match 'block')
 Check 'a real block record is counted (two real ones pass)' (-not (Stop-Run @($prompt1, $letter, $blockNote, $blockNote) @{}).Trim())
 Check 'a user prompt that mentions tool_use or tool_result is still a turn boundary' ((Stop-Run @($prompt1, $letter, $blockNote, $blockNote, @{ type = 'user_text'; text = 'what does "tool_use" and "tool_result" mean?' }, $letter) @{}) -match 'block')
+# 0.3.1 (finder item 1): a prompt that is exactly the word puts the LITERAL "tool_use" / "tool_result" (quotes included) in its JSON line.
+foreach ($w in @('tool_use', 'tool_result')) {
+    $tp = Transcript @($prompt1, $letter, $blockNote, $blockNote, @{ type = 'user_text'; text = $w }, $letter) "lit-$w.jsonl"
+    Check "fixture: the prompt line holds the literal `"$w`"" ((Get-Content -LiteralPath $tp -Raw).Contains('"' + $w + '"'))
+    Check "a prompt whose JSON holds the literal `"$w`" is still a turn boundary (blocks again)" ((Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tp; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
+}
+
+# 0.3.1 (finder item 2): tool paths are compared after resolving '..' and relative paths against the chat's folder.
+function PathCall($p, $id) { @{ type = 'tool_use'; id = $id; name = 'Write'; input = @{ file_path = $p } } }
+function OkFor($id) { @{ type = 'tool_result'; tool_use_id = $id; content = 'ok' } }
+Check 'a relative letters path is real work (blocks)' ((Stop-Run @($prompt1, (PathCall 'letters\b.docx' 'R1')) @{}) -match 'block')
+Check 'a relative log.md written last covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall 'log.md' 'R2'), (OkFor 'R2')) @{}).Trim())
+Check "a log.md reached through '..' written last covers the work" (-not (Stop-Run @($prompt1, $letter, (PathCall (Join-Path $ws 'letters\..\log.md') 'R3'), (OkFor 'R3')) @{}).Trim())
+Check "a '..' path that leaves the workspace's log.md for letters is real work" ((Stop-Run @($prompt1, $letter, (PathCall (Join-Path $ws 'log.md\..\letters\c.docx') 'R4')) @{}) -match 'block')
+Check "tasks.md reached through '..' alone is bookkeeping" (-not (Stop-Run @($prompt1, (PathCall (Join-Path $ws 'letters\..\tasks.md') 'R5')) @{}).Trim())
+# 0.3.1 (finder item 5): following the CLAUDE.md order (wiki and tasks.md first, log.md last) is never blocked.
+Check 'CLAUDE.md order: letter, wiki page, tasks.md, then log.md last: passes' (-not (Stop-Run @($prompt1, $letter, (WikiCall 'projects\plan.md' 'O1'), (PathCall (Join-Path $ws 'tasks.md') 'O2'), (PathCall (Join-Path $ws 'log.md') 'O3'), (OkFor 'O3')) @{}).Trim())
 
 # Item 2 (PR #6 rounds 1 and 2): only the three EXACT fixed launcher commands count as read-only. The launcher
 # holds no path, so there is no path to forge and no ".." to resolve: any other command is judged by the normal rules.

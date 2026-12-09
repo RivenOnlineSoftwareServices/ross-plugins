@@ -9,8 +9,17 @@
 function Get-NormalPath([string]$p) {
     # Lower-case, no trailing backslash, forward slashes turned back: a stable key
     # for comparing two folder paths on Windows (paths are case-insensitive here).
+    # A full path is canonicalised first ("." and ".." resolved, doubled slashes
+    # collapsed); a relative path is anchored on $script:HandsUpBase when a caller
+    # (the Stop hook) has set it, so "letters\x.docx" and "<ws>\Wiki\memory\..\..\x"
+    # compare as the files they really are (0.3.1, finder item 2).
     if (-not $p) { return '' }
-    return $p.Replace('/', '\').TrimEnd('\').ToLowerInvariant()
+    $q = $p.Replace('/', '\')
+    try {
+        if (-not [IO.Path]::IsPathRooted($q) -and $script:HandsUpBase) { $q = [IO.Path]::Combine([string]$script:HandsUpBase, $q) }
+        if ($q -match '^([A-Za-z]:\\|\\\\)') { $q = [IO.Path]::GetFullPath($q) }
+    } catch { }
+    return $q.TrimEnd('\').ToLowerInvariant()
 }
 
 function Read-HandsUpJson([string]$file) {

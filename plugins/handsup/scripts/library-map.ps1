@@ -19,6 +19,9 @@ $req = Read-HandsUpRequest 'library-map'
 if (-not $req.Ok) { "REQUEST ERROR: $($req.Error)"; exit 2 }
 $lib = [string]$req.Data.library
 if (-not (Test-RequestPath $lib)) { 'REQUEST ERROR: library must be a full path to the library folder'; exit 2 }
+# Canonical form first ("." and ".." resolved, "/" turned to "\"), so the folder
+# names cut from FullName below line up (0.3.1, finder item 7).
+try { $lib = [IO.Path]::GetFullPath($lib) } catch { 'REQUEST ERROR: library must be a full path to the library folder'; exit 2 }
 $lib = $lib.TrimEnd('\')
 if ($lib -match '^[A-Za-z]:$') { $lib += '\' }
 $ErrorActionPreference = 'Continue'
