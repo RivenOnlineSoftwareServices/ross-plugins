@@ -1,9 +1,9 @@
 # stop-check.ps1 - HandsUp Stop hook.
 # Replaces the person having to type "end". When Claude is about to finish a
 # reply in a HandsUp Project, this looks at THIS chat's own transcript: if
-# Claude did work after its last successful edit of log.md (changed a file in
-# the workspace or the scheme library, ran a shell command that writes there,
-# or sent a ROSS Bridge message), it sends Claude back to log the work, update
+# Claude did work after its last successful edit of log.md (changed any other file,
+# the private wiki and tasks.md included, ran a shell command that writes, or
+# sent a ROSS Bridge message), it sends Claude back to log the work, update
 # tasks.md and the private wiki. /handsup:end writes log.md LAST, so it needs
 # no exemption.
 #
@@ -12,8 +12,7 @@
 # prompt (every block reason starts with $tok):
 #   - normal case: work after the last log entry is blocked up to 2 times a turn,
 #     and the check also covers work done in the continuation after a block;
-#   - library overlapping the workspace (misconfigured), a library or private wiki
-#     setting that is not a full folder path, or more than one matching
+#   - library overlapping the workspace (misconfigured), or more than one matching
 #     scheme: one fixed nudge per turn, and it is not remembered across turns.
 #     Named residual: work done in such a turn is not asked for again later
 #     (setup refuses to save an overlapping library so the first case should not arise).
@@ -26,31 +25,25 @@
 # calls (names, file paths, shell commands).
 $ErrorActionPreference = 'SilentlyContinue'
 # The whole hook runs on one budget (Claude Code stops it at 15 seconds): the transcript walk
-# gives up at $walkLimit seconds, counted from the process start (Codex PR #8 round 1).
+# gives up at $walkLimit seconds, counted from the process start (Codex PR #8 round 1), so
+# PowerShell's own start-up is inside the budget (Gemini PR #8 item 3); 8 seconds leaves room for
+# one last large line and the reply inside Claude Code's 15.
 $hookClock = [Diagnostics.Stopwatch]::StartNew()
-# Counted from the PROCESS start, so PowerShell's own start-up is inside the budget (Gemini PR #8
-# item 3); 8 seconds leaves room for one last large line and the reply inside Claude Code's 15.
 $startedAgo = 0
 try { $startedAgo = [Math]::Max(0, ((Get-Date) - (Get-Process -Id $PID).StartTime).TotalSeconds) } catch { $startedAgo = 0 }
 $walkLimit = 8 - $startedAgo
 # Tests may only LOWER the budget (to force the fallback); nothing can raise it.
 $testBudget = $env:HANDSUP_TEST_BUDGET_MS -as [double]
 if ($testBudget -gt 0 -and ($testBudget / 1000) -lt $walkLimit) { $walkLimit = $testBudget / 1000 }
-. (Join-Path $PSScriptRoot 'handsup-find.ps1')
-. (Join-Path $PSScriptRoot 'launcher.ps1')   # the fixed launcher commands the skills ship (the read-only exception below)
-$tok = 'HandsUp stop-check:'
 
-$inp = $null
-try { $inp = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))).ReadToEnd() | ConvertFrom-Json } catch { exit 0 }
-if (-not $inp) { exit 0 }
-$active = [bool]$inp.stop_hook_active
-
-# A HARD deadline (Codex PR #8 round 2): the per-line time check above cannot interrupt one slow
-# read or parse, so a watchdog on its own thread ends the hook 11 seconds after the process started,
-# inside Claude Code's 15. Until the hook knows this is HandsUp work it ends silently (as for any
-# other chat); from then on it gives the unreadable-transcript answer below ($guard.Reason). The main
-# thread takes the same lock before it answers, so exactly one of the two answers, once. It ends the
-# process with TerminateProcess (exit code 0): Environment.Exit waits for the busy main thread.
+# A HARD deadline (Codex PR #8 rounds 2 and 3), started before anything that could block: the
+# per-line time check cannot interrupt one slow read or parse, so a watchdog on its own thread ends
+# the hook 11 seconds after the process started, inside Claude Code's 15. Until the hook knows this
+# is HandsUp work it ends silently (as for any other chat); from the moment it does, it gives the
+# unreadable-transcript answer ($guard.Reason). Whoever answers holds the lock until the answer is
+# written and flushed, so exactly one answer is given, once; if the main thread holds the lock and
+# stalls, the watchdog still ends the process after 2 more seconds. It ends the process with
+# TerminateProcess (exit code 0): Environment.Exit waits for the busy main thread.
 $deadlineMs = [Math]::Max(0, (11 - $startedAgo) * 1000)
 $testDeadline = $env:HANDSUP_TEST_DEADLINE_MS -as [double]
 if ($testDeadline -gt 0) { $testDeadline = [Math]::Max(0, $testDeadline - $startedAgo * 1000); if ($testDeadline -lt $deadlineMs) { $deadlineMs = $testDeadline } }
@@ -60,10 +53,11 @@ try {
     [void]$watch.AddScript({
         param($g, $ms)
         Start-Sleep -Milliseconds $ms
-        [Threading.Monitor]::Enter($g.SyncRoot)
-        if ($g.Done) { [Threading.Monitor]::Exit($g.SyncRoot); return }
-        $g.Done = $true
-        if ($g.Reason) { [Console]::Out.Write($g.Reason); [Console]::Out.Flush() }
+        if ([Threading.Monitor]::TryEnter($g.SyncRoot, 2000)) {
+            if ($g.Done) { [Threading.Monitor]::Exit($g.SyncRoot); return }
+            $g.Done = $true
+            if ($g.Reason) { [Console]::Out.Write($g.Reason); [Console]::Out.Flush() }
+        }
         $p = [Diagnostics.Process]::GetCurrentProcess()
         $nm = [Diagnostics.Process].Assembly.GetType('Microsoft.Win32.NativeMethods')
         $tp = if ($nm) { $nm.GetMethod('TerminateProcess', [Reflection.BindingFlags]'NonPublic,Public,Static') }
@@ -72,17 +66,26 @@ try {
     }).AddArgument($guard).AddArgument([int]$deadlineMs)
     [void]$watch.BeginInvoke()
 } catch { }
+
+. (Join-Path $PSScriptRoot 'handsup-find.ps1')
+. (Join-Path $PSScriptRoot 'launcher.ps1')   # the fixed launcher commands the skills ship (the read-only exception below)
+$tok = 'HandsUp stop-check:'
 function Stop-Hook([string]$reason) {
-    # The one way the hook ends once the watchdog runs: take the lock, mark the answer given, then
-    # print the block (if any). Block reasons are fixed text only: nothing from handsup.json, a path
-    # or a file name is ever put into one.
+    # The one way the hook answers: take the lock, and keep it until the block (if any) is written and
+    # flushed. Block reasons are fixed text only: nothing from handsup.json, a path or a file name is
+    # ever put into one.
     [Threading.Monitor]::Enter($guard.SyncRoot)
     if ($guard.Done) { [Threading.Monitor]::Exit($guard.SyncRoot); exit 0 }
     $guard.Done = $true
-    [Threading.Monitor]::Exit($guard.SyncRoot)
-    if ($reason) { @{ decision = 'block'; reason = "$tok $reason" } | ConvertTo-Json -Compress | Write-Output }
+    if ($reason) { [Console]::Out.Write((@{ decision = 'block'; reason = "$tok $reason" } | ConvertTo-Json -Compress)); [Console]::Out.Flush() }
     exit 0
 }
+
+$inp = $null
+try { $inp = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))).ReadToEnd() | ConvertFrom-Json } catch { exit 0 }
+if (-not $inp) { exit 0 }
+$active = [bool]$inp.stop_hook_active
+
 $cwd = if ($inp.cwd) { [string]$inp.cwd } else { (Get-Location).Path }
 # Relative tool paths are resolved from the chat's own folder (see Get-NormalPath).
 $script:HandsUpBase = $cwd
@@ -97,6 +100,23 @@ $logOn = $false
 foreach ($f in $found) { if ((Get-HandsUpSetting $f.Config 'autoLog' $true) -ne $false) { $logOn = $true } }
 if (-not $logOn) { exit 0 }
 
+# This is HandsUp work. What the hook says when work is not logged, and how many times a turn.
+if ($ambiguous) {
+    # Which workspace the work belongs to is unknown.
+    $nudge = "more than one scheme matches this folder (the briefing lists them), so your work cannot be logged to the right workspace. Tell the person in one plain line to move this chat to the chosen scheme's own workspace folder (under HandsUp in their user folder) before doing more work, then finish your reply."; $maxBlocks = 1
+} elseif ($ws.Misconfigured) {
+    # The library equals or contains the workspace, so the workspace log.md is library work and
+    # can never count as logging. Say what is wrong instead of asking for a log entry.
+    $nudge = "this workspace's handsup.json has a library folder that equals or contains the workspace folder, so your work cannot be logged automatically. Do not edit log.md for this. Tell the person in one plain line to fix library in handsup.json (it must be the shared SharePoint folder, separate from the workspace; /handsup:setup fixes it), then finish your reply."; $maxBlocks = 1
+} else {
+    $nudge = "you changed files in the person's workspace after the last log.md entry. Before finishing, in this order: first do all the filing (the private wiki, as your working rules say) and update tasks.md; then, as the very LAST write, add one line per thing done to the workspace log.md (- <date>: <what>). Write nothing after it. Do it quietly, then finish your reply with one short line saying it is logged."; $maxBlocks = 2
+}
+# From here the watchdog gives the unreadable-transcript answer if the hook runs out of time.
+if (-not $active) { $guard.Reason = (@{ decision = 'block'; reason = "$tok $nudge" } | ConvertTo-Json -Compress) }
+# Tests only: hold the hook here, to reach the time limits without a huge transcript.
+$stall = $env:HANDSUP_TEST_STALL_MS -as [int]
+if ($stall -gt 0) { Start-Sleep -Milliseconds $stall }
+
 # A missing or unreadable transcript is unknown work, not proof of none: it is
 # handled like a read failure further down (one nudge).
 $tp = [string]$inp.transcript_path
@@ -105,44 +125,16 @@ $unreadable = (-not $tp -or -not (Test-Path -LiteralPath $tp))
 # per MB measured on Windows PowerShell 5.1): it is not read at all, and counts as unreadable.
 if (-not $unreadable) { try { if ((Get-Item -LiteralPath $tp -ErrorAction Stop).Length -gt 100MB) { $unreadable = $true } } catch { $unreadable = $true } }
 
-$wsKey = if ($ws) { Get-NormalPath $ws.Path } else { '' }
-# The library must be a full path ('' base): "C:lib", "\lib" or "lib" cannot be placed reliably.
-$libKey = if ($ws -and $ws.Config.library) { Get-NormalPath ([string]$ws.Config.library) '' } else { '' }
-# A library named through a subst drive is also compared as the folder that drive stands for, so a
-# bookkeeping file under the real folder is library work too (Codex PR #8 round 2).
-$libReal = if ($libKey -and -not $libKey.StartsWith('?')) { Resolve-SubstKey $libKey } else { '' }
-$logKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'log.md') } else { '' }
-# Only the workspace's own tasks.md is exempt (a nested tasks.md is a real file).
-$tasksKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'tasks.md') } else { '' }
-# The skills' request file (Read-HandsUpRequest): writing it is part of running a read-only script.
+# 0.3.1, Codex PR #8 round 3 (Rule #28 class sweep of the alias class): only TWO files are ever exempt,
+# both in the person's own HandsUp folder: the workspace log.md (which IS the logging) and the skills'
+# request file (writing it is part of running a read-only script). Every other edit is work, the
+# private wiki and tasks.md included: the logging step writes those BEFORE log.md, so they never need
+# an exemption, and where a wiki or library path really lands (a junction, subst or mapped drive, a
+# share or an alias name) no longer decides anything. An exempt file must also be reached by a plain
+# path (Test-PlainPath: local fixed drive, not subst, no link anywhere above it).
+# A misconfigured workspace (the library equals or contains it) has no log exemption: its log.md is library work.
+$logKey = if ($ws -and -not $ws.Misconfigured) { Get-NormalPath (Join-Path $ws.Path 'log.md') } else { '' }
 $requestKey = Get-NormalPath (Join-Path (Join-Path $env:USERPROFILE 'HandsUp') 'request.json') ''
-# The private wiki: only the bookkeeping files the logging step itself writes
-# (log.md, state.md, index.md, tasks.md directly in it, and anything under its
-# memory folder) are exempt from counting as work. Any other edit there (a real
-# page such as projects\plan.md) is work. If the wiki path equals, contains or
-# sits inside the library path, nothing is exempt: every edit counts.
-# A relative privateWiki setting belongs to the workspace, never to the folder the chat runs in.
-# A setting that starts with a single slash ("\Wiki") names no drive and no workspace folder: it is
-# a broken setting ('' base, so it fails closed), as session-brief also treats it (Gemini PR #8 item 2).
-$pw = if ($ws -and $ws.Config.privateWiki) { [string]$ws.Config.privateWiki } else { '' }
-$wikiBase = if ($pw -match '^[\\/](?![\\/])') { '' } else { [string]$ws.Path }
-$wikiKey = if ($ws) { Get-NormalPath $(if ($pw) { $pw } else { Join-Path $ws.Path 'Wiki' }) $wikiBase } else { '' }
-# A library or private wiki setting that cannot be keyed (Get-NormalPath's "?") is a broken
-# setting: where work lands is unknown, so any edit counts as work and gets one fixed nudge
-# per turn that names the setting (Codex PR #7 round 4, Gemini class sweep B6).
-# A library that reaches this computer through a network share (Test-LocalShare) is refused the same
-# way: it may be the plain local workspace or wiki under another name (Codex PR #8 round 2).
-$badCfg = [bool]($ws -and ($libKey.StartsWith('?') -or $wikiKey.StartsWith('?') -or ($libReal -and (Test-LocalShare $libReal))))
-function Test-UnderKey([string]$p, [string]$root) { return [bool]($root -and ($p -eq $root -or $p.StartsWith($root + '\') -or $root.StartsWith($p + '\'))) }
-$wikiExempt = [bool]$wikiKey
-if ((Test-UnderKey $wikiKey $libKey) -or (Test-UnderKey $wikiKey $libReal)) { $wikiExempt = $false }
-$wikiBook = @('log.md', 'state.md', 'index.md', 'tasks.md')
-function Test-WikiBookkeeping([string]$p) {
-    # True for a bookkeeping file of the private wiki (see above); false for everything else.
-    if (-not $wikiExempt -or -not $p.StartsWith($wikiKey + '\')) { return $false }
-    $rel = $p.Substring($wikiKey.Length + 1)
-    return ($wikiBook -contains $rel) -or $rel.StartsWith('memory\')
-}
 $editTools = @('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
 $shellTools = @('Bash', 'PowerShell')
 # What a shell command does cannot be read reliably from its text, so the rule
@@ -196,26 +188,6 @@ function Test-ReadOnly([string]$cmd) {
     return $true
 }
 
-# What this hook says when work is not logged, by kind of workspace, and how many times a turn.
-if ($ambiguous) {
-    # Which workspace the work belongs to is unknown.
-    $nudge = "more than one scheme matches this folder (the briefing lists them), so your work cannot be logged to the right workspace. Tell the person in one plain line to move this chat to the chosen scheme's own workspace folder (under HandsUp in their user folder) before doing more work, then finish your reply."; $maxBlocks = 1
-} elseif ($badCfg) {
-    # The library or private wiki setting is not a full folder path: work cannot be placed, so
-    # say what is wrong instead of asking for a log entry.
-    $nudge = "this workspace's handsup.json names a library or private wiki folder that is not a full folder path (such as C:\...) or that reaches this computer through a network share, so your work cannot be checked. Do not edit log.md for this. Tell the person in one plain line to run /handsup:setup again to fix it, then finish your reply."; $maxBlocks = 1
-} elseif ($ws.Misconfigured) {
-    # The library equals or contains the workspace, so the workspace log.md is library work and
-    # can never count as logging. Say what is wrong instead of asking for a log entry.
-    $nudge = "this workspace's handsup.json has a library folder that equals or contains the workspace folder, so your work cannot be logged automatically. Do not edit log.md for this. Tell the person in one plain line to fix library in handsup.json (it must be the shared SharePoint folder, separate from the workspace; /handsup:setup fixes it), then finish your reply."; $maxBlocks = 1
-} else {
-    $nudge = "you changed files in the person's workspace after the last log.md entry. Before finishing, in this order: first do all the filing (the private wiki, as your working rules say) and update tasks.md; then, as the very LAST write, add one line per thing done to the workspace log.md (- <date>: <what>). Write nothing after it. Do it quietly, then finish your reply with one short line saying it is logged."; $maxBlocks = 2
-}
-# From here the watchdog gives the unreadable-transcript answer if the hook runs out of time.
-if (-not $active) { $guard.Reason = (@{ decision = 'block'; reason = "$tok $nudge" } | ConvertTo-Json -Compress) }
-# Tests only: hold the hook here, to reach the time limits without a huge transcript.
-$stall = $env:HANDSUP_TEST_STALL_MS -as [int]
-if ($stall -gt 0) { Start-Sleep -Milliseconds $stall }
 
 # Walk the transcript in order, numbering every tool call (several can sit in
 # one transcript line, so the count is per call, not per line). Remember the
@@ -245,13 +217,14 @@ try {
     $js = New-Object System.Web.Script.Serialization.JavaScriptSerializer
     $js.MaxJsonLength = [int]::MaxValue; $js.RecursionLimit = 1000
 } catch { $js = $null }   # PowerShell 7 has no System.Web.Extensions: ConvertFrom-Json there (no 2 MB limit)
-# Only this hook's own feedback counts as one of its blocks: Claude Code writes it as a line
-# "[<the hook's command>]: <its reason>", and this hook's command runs stop-check.ps1 and every
-# reason it gives starts with $tok. Another hook's feedback that merely quotes $tok is not
-# counted (Codex PR #8 round 1), nor is a command whose script name only ENDS in stop-check.ps1
-# (such as other-stop-check.ps1): the name must stand alone, after a slash, a space or a quote
-# and before a quote, a space or the closing bracket (Codex PR #8 round 2).
-$ownFeedback = '(?m)^\[(?:[^\]\r\n]*[\\/ "''])?stop-check\.ps1(?:["''\s][^\]\r\n]*)?\]: ' + [regex]::Escape($tok)
+# Only this hook's own feedback counts as one of its blocks. Claude Code writes Stop-hook feedback as a
+# line "[<label>]: <reason>", where the label is the hook's command or, in current versions, only
+# "command hook <n>" (measured in real transcripts), so the label cannot identify the hook. Every
+# reason this hook gives STARTS with $tok, so a block is a feedback line whose reason starts with
+# $tok. Another hook's feedback that merely quotes $tok later in its reason is not counted (Codex
+# PR #8 round 1). Named residual: a hook that starts its own reason with this exact token
+# impersonates this one on purpose.
+$ownFeedback = '(?m)^\[[^\]\r\n]*\]: ' + [regex]::Escape($tok)
 # Opening or reading the transcript can fail even after Test-Path succeeded (a
 # lock, an access change, the file removed). That is not proof that no work
 # happened, so it is treated as work (one nudge) and never as an error exit.
@@ -300,27 +273,17 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
         if ($c.type -cne 'tool_use') { continue }
         $k++
         $tool = [string]$c.name
-        if ($ambiguous -or $badCfg) {
-            # No workspace (or no usable library or wiki setting) to compare paths with: any
+        if ($ambiguous) {
+            # No single workspace to compare paths with: any
             # edit, any shell command that is not read-only, or any send is work.
             if ($editTools -contains $tool -or ($tool -like 'mcp__*' -and $tool -like '*__send') -or ($shellTools -contains $tool -and -not (Test-ReadOnly ([string]$c.input.command)))) { $lastWork = $k }
         } elseif ($editTools -contains $tool) {
             # NotebookEdit names its file in notebook_path, the others in file_path.
             $p = Get-NormalPath $(if ($c.input.file_path) { [string]$c.input.file_path } else { [string]$c.input.notebook_path })
-            # 0.3.1 simplification (Rule #28 change of approach after Codex PR #7 round 5): an edit
-            # is WORK unless its path is provably one of the logging step's own files, in plain
-            # form. The hook no longer decides where a path lands (workspace, library, elsewhere),
-            # so an alias (junction, subst or mapped drive), a short name, an unusual or missing
-            # path, or a missing library setting can only add a nudge, never hide work.
-            # Exempt, compared as canonical keys: the workspace log.md (counted as logging once
-            # its result arrives without an error), the workspace tasks.md, the private wiki's
-            # bookkeeping files, and HandsUp\request.json (the skills' request file).
-            # A log.md inside the library (library equals or contains the workspace) is not
-            # logging: that case is reported on its own below ($ws.Misconfigured).
-            if (-not $p -or $p.StartsWith('?')) { $lastWork = $k }
-            elseif ((Test-UnderKey $p $libKey) -or (Test-UnderKey $p $libReal)) { $lastWork = $k }
-            elseif ($p -eq $logKey) { if ($c.id -and (Test-PlainPath $p)) { $pendingLog[[string]$c.id] = $k } else { $lastWork = $k } }
-            elseif (($p -eq $tasksKey -or $p -eq $requestKey -or (Test-WikiBookkeeping $p)) -and (Test-PlainPath $p)) { continue }
+            # 0.3.1: an edit is WORK unless it is one of the two exempt files above, named by a plain path.
+            # The workspace log.md counts as logging once its result arrives without an error.
+            if ($p -and -not $p.StartsWith('?') -and $p -eq $logKey -and $c.id -and (Test-PlainPath $p)) { $pendingLog[[string]$c.id] = $k }
+            elseif ($p -and -not $p.StartsWith('?') -and $p -eq $requestKey -and (Test-PlainPath $p)) { continue }
             else { $lastWork = $k }
         } elseif ($shellTools -contains $tool) {
             # This is a HandsUp chat: any shell command that is not plainly
