@@ -448,7 +448,7 @@ function Launcher([string]$name) { Get-HandsUpLauncher $name }
 # The launcher is one -EncodedCommand (base64: nothing to quote, the same in the Bash and PowerShell tools). Decode it and
 # hold it to what it must do, so the hook is not exempting an arbitrary blob.
 $decoded = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(((Launcher 'library-map') -split ' ')[-1]))
-Check 'the launcher reads the active install record and refuses an install outside the plugin cache' ($decoded -match 'installed_plugins.json' -and $decoded -match 'handsup@ross' -and $decoded -match 'outside the plugin cache' -and $decoded -notmatch 'Get-ChildItem' -and $decoded -notmatch 'LastWriteTime')
+Check 'the launcher reads the active install record and refuses an install outside the plugin cache' ($decoded -match 'installed_plugins.json' -and $decoded -match 'handsup@ross' -and $decoded -match 'outside' -and $decoded -match 'run.ps1' -and $decoded -notmatch 'Get-ChildItem' -and $decoded -notmatch 'LastWriteTime')
 # Item 2 of round 4: the exemption holds only when THIS hook's plugin root is the user-scope install the launcher runs.
 $ownRoot = (Resolve-Path -LiteralPath (Join-Path $Scripts '..')).Path
 function Set-Record($entries) {
@@ -496,7 +496,7 @@ foreach ($evil in @(
         $fixedLm.ToUpperInvariant(),
         ($fixedLm -replace 'Bypass', 'Bypass -Foo'),
         ($fixedLm -replace 'EncodedCommand ', 'EncodedCommand A'),
-        ($fixedLm -replace 'EncodedCommand J', 'EncodedCommand K'),
+        ($fixedLm -replace 'EncodedCommand d', 'EncodedCommand e'),
         ("powershell -NoProfile -ExecutionPolicy Bypass -Command '& (Get-ChildItem -LiteralPath ${dl}env:USERPROFILE${bsl}.claude${bsl}plugins${bsl}cache${bsl}ross${bsl}handsup -Recurse -Filter library-map.ps1 | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName; exit ${dl}LASTEXITCODE'"),
         ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $dl + '(touch x)/scripts/library-map.ps1"'),
         ('powershell -NoProfile -ExecutionPolicy Bypass -File "C:/elsewhere/scripts/library-map.ps1"'),

@@ -4,43 +4,38 @@
 # holds only A-Z a-z 0-9 + / =, so neither Git Bash nor Windows PowerShell 5.1 can expand, strip or
 # split anything: the same text works from the Bash tool and the PowerShell tool.
 #
-# What the encoded launcher does (it never searches, never picks "the newest"):
-#   1. reads %USERPROFILE%\.claude\plugins\installed_plugins.json (the ACTIVE install record);
-#   2. takes the single user-scope entry of plugins["handsup@ross"] and its installPath;
-#   3. refuses the install unless it sits under %USERPROFILE%\.claude\plugins\cache\ross\handsup;
-#   4. runs exactly <installPath>\scripts\<name>.ps1 and exits with that script's exit code.
-# Anything else prints "LAUNCH ERROR: ..." on STDOUT (a parent PowerShell reads an -EncodedCommand child's stderr as CLIXML and would lose plain text) and exits 91 (record unreadable), 92 (no single
-# user entry / bad installPath), 93 (installPath outside the cache), 94 (the script is missing) or
-# 95 (handsup@ross has ANY entry that is not user scope: only a user-scope install is supported).
-# These never collide with the scripts' own codes (0, 1, 2).
+# The encoded part is a deliberately small STAGE 1 (the skills must hold it, and a skill edit is
+# size-limited). It never searches and never picks "the newest":
+#   1. reads %USERPROFILE%\.claude\plugins\installed_plugins.json and takes the user-scope entry of
+#      plugins["handsup@ross"] (at least one) and its installPath;
+#   2. requires that installPath to sit under %USERPROFILE%\.claude\plugins\cache\ross\handsup;
+#   3. requires <installPath>\scripts\run.ps1 to exist, then runs it with the script name and exits
+#      with its exit code.
+# STAGE 2 is scripts\run.ps1 (everything else: scope rules, own-folder check, known names, the script).
+# A stage-1 failure prints "LAUNCH ERROR: ..." on STDOUT (a parent PowerShell reads an -EncodedCommand
+# child's stderr as CLIXML and would lose plain text) and exits 91 (record unreadable), 92 (no single
+# user entry), 93 (installPath outside the cache), 94 (run.ps1 missing) or 96 (run.ps1 never reached an
+# exit). Stage 2 adds 95 (handsup@ross has ANY entry that is not user scope). None collides with the
+# scripts' own codes (0, 1, 2).
 #
 # The Stop hook compares the command text of a Bash/PowerShell call to these exact strings.
 
 $script:HandsUpLauncherTemplate = @'
-$n='__NAME__'
-function F($c,$m){[Console]::Out.WriteLine('LAUNCH ERROR: '+$m);exit $c}
-$u=$env:USERPROFILE
-if(!$u){F 91 'USERPROFILE is not set'}
-$j=Join-Path $u '.claude\plugins\installed_plugins.json'
-if(![IO.File]::Exists($j)){F 91 'installed_plugins.json is missing'}
-try{$d=[IO.File]::ReadAllText($j)|ConvertFrom-Json}catch{F 91 'installed_plugins.json cannot be read'}
-$a=@($d.plugins.'handsup@ross'|Where-Object{$_})
-if(@($a|Where-Object{$_.scope -ne 'user'}).Count -gt 0){F 95 'a project install of HandsUp is not supported; install it for your user only'}
-$e=$a
-if($e.Count -ne 1){F 92 'handsup@ross has no single user install'}
-$p=[string]$e[0].installPath
-if($p -notmatch '^[A-Za-z]:[\\/]' -or $p -match '[\x00-\x1F]'){F 92 'installPath is not a drive path'}
-try{$r=[IO.Path]::GetFullPath((Join-Path $u '.claude\plugins\cache\ross\handsup')).TrimEnd('\')+'\';$i=[IO.Path]::GetFullPath($p).TrimEnd('\')+'\'}catch{F 92 'installPath cannot be resolved'}
-if($i.Length -le $r.Length -or !$i.StartsWith($r,[StringComparison]::OrdinalIgnoreCase)){F 93 'installPath is outside the plugin cache'}
-$s=$i+'scripts\'+$n+'.ps1'
-if(![IO.File]::Exists($s)){F 94 ('missing '+$s)}
-$global:LASTEXITCODE=0
-& $s
-exit ([int]$LASTEXITCODE)
+trap{"LAUNCH ERROR: $_";exit $c}
+$u="$env:USERPROFILE\.claude\plugins"
+$c=91
+$a=([IO.File]::ReadAllText("$u\installed_plugins.json")|ConvertFrom-Json).plugins.'handsup@ross'|?{$_.scope-eq'user'}
+$c=92
+$p=[IO.Path]::GetFullPath($a.installPath)
+$c=93
+if(!$p.StartsWith("$u\cache\ross\handsup\",5)){throw 'outside'}
+$c=94
+& "$p\scripts\run.ps1" __NAME__
+exit $LASTEXITCODE
 '@
 
 function Get-HandsUpLauncherSource([string]$name) {
-    # The readable launcher with the script name filled in (line endings fixed so the text never varies by checkout).
+    # The readable stage 1 with the script name filled in (line endings fixed so the text never varies by checkout).
     return ($script:HandsUpLauncherTemplate -replace "`r`n", "`n").Replace('__NAME__', $name)
 }
 function Get-HandsUpLauncher([string]$name) {
