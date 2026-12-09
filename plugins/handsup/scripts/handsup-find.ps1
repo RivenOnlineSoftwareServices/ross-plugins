@@ -67,12 +67,21 @@ function Get-Section([string]$file, [string]$heading, [int]$max) {
     try { $all = [IO.File]::ReadAllLines($file, (New-Object Text.UTF8Encoding $false)) } catch { $r.Ok = $false; return $r }
     $res = New-Object System.Collections.Generic.List[string]
     $want = '^ {0,3}#{1,6}\s+' + [regex]::Escape($heading) + '\s*#*\s*$'
+    $fence = ''
     foreach ($l in $all) {
+        # Lines inside a fenced code block (``` or ~~~) are never headings.
+        $fm = [regex]::Match($l, '^ {0,3}(`{3,}|~{3,})')
+        if ($fm.Success) {
+            $mark = $fm.Groups[1].Value
+            if (-not $fence) { $fence = $mark.Substring(0, 1) * $mark.Length }
+            elseif ($mark[0] -eq $fence[0] -and $mark.Length -ge $fence.Length) { $fence = '' }
+        }
+        $isHeading = (-not $fence) -and (-not $fm.Success)
         if (-not $r.Found) {
-            if ($l -match $want) { $r.Found = $true }
+            if ($isHeading -and $l -match $want) { $r.Found = $true }
             continue
         }
-        if ($l -match '^ {0,3}#{1,6}(\s|$)') { break }
+        if ($isHeading -and $l -match '^ {0,3}#{1,6}(\s|$)') { break }
         if ($l.Trim()) { $res.Add($l); if ($res.Count -ge $max) { break } }
     }
     $r.Lines = $res.ToArray()

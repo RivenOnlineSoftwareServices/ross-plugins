@@ -15,7 +15,10 @@ $ErrorActionPreference = 'SilentlyContinue'
 $inp = $null
 try { $inp = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))).ReadToEnd() | ConvertFrom-Json } catch { exit 0 }
 if (-not $inp) { exit 0 }
-$active = [bool]$inp.stop_hook_active
+# Never block while stop_hook_active is true: that is the reply to an earlier
+# block, and blocking again would loop. Anything that could not be logged then is
+# remembered in a "log owed" marker (see below) and asked for on a later stop.
+if ($inp.stop_hook_active) { exit 0 }
 
 $cwd = if ($inp.cwd) { [string]$inp.cwd } else { (Get-Location).Path }
 $found = @(Find-HandsUpMatches $cwd)
@@ -24,10 +27,6 @@ if ($found.Count -eq 0) { exit 0 }
 # the work belongs to is unknown, so any work gets one nudge to move the chat.
 $ambiguous = ($found.Count -gt 1)
 $ws = if ($ambiguous) { $null } else { $found[0] }
-# A misconfigured workspace (library equals or contains it) is blocked on EVERY
-# stop while work is unlogged, until the config is fixed; every other case gets
-# one nudge (stop_hook_active ends it).
-if ($active -and -not ($ws -and $ws.Misconfigured)) { exit 0 }
 # Setting autoLog (handsup.json "settings", changed with /handsup:settings): false = no check.
 $logOn = $false
 foreach ($f in $found) { if ((Get-HandsUpSetting $f.Config 'autoLog' $true) -ne $false) { $logOn = $true } }
@@ -37,6 +36,9 @@ if (-not $logOn) { exit 0 }
 # handled like a read failure further down (one nudge).
 $tp = [string]$inp.transcript_path
 $unreadable = (-not $tp -or -not (Test-Path -LiteralPath $tp))
+
+$sid = [string]$inp.session_id
+if (-not $sid) { $sid = 'nosession' }
 
 $wsKey = if ($ws) { Get-NormalPath $ws.Path } else { '' }
 $libKey = if ($ws) { Get-NormalPath ([string]$ws.Config.library) } else { '' }
@@ -157,30 +159,84 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
 } catch { $unreadable = $true }
 if ($unreadable) { $k++; $lastWork = $k }
 
+# "Log owed" marker: when work cannot be logged right now (the library overlaps
+# the workspace, or the transcript is unknown) the hook remembers that, per
+# workspace and chat, in the user's local app data (never in the library, never
+# synced). On a later stop it is asked for again, once per turn, as soon as the
+# config is fine, until a log entry has been written after the marker was made.
+function Get-MarkerFile {
+    if (-not $ws) { return $null }
+    $base = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { $env:TEMP }
+    if (-not $base) { return $null }
+    $dir = Join-Path $base 'HandsUp\state'
+    $dk = Get-NormalPath $dir
+    if ($libKey -and ($dk -eq $libKey -or $dk.StartsWith($libKey + '\'))) { return $null }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $h = ($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($wsKey + '|' + $sid)) | ForEach-Object { $_.ToString('x2') }) -join ''
+    return Join-Path $dir ('log-owed-' + $h.Substring(0, 24) + '.json')
+}
+function Read-Marker {
+    try { $f = Get-MarkerFile; if ($f -and (Test-Path -LiteralPath $f)) { return (Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json) } } catch { }
+    return $null
+}
+function Set-Marker([int]$k0, [int]$told) {
+    # k0 = tool calls seen when the marker was first made (-1 unknown); told = tool
+    # calls seen when the overlap message was last sent. The first k0 and time are kept.
+    try {
+        $f = Get-MarkerFile; if (-not $f) { return }
+        $m = Read-Marker
+        $time = [DateTime]::UtcNow.Ticks
+        if ($m) { $k0 = [int]$m.k0; $time = [int64]$m.time }
+        New-Item -ItemType Directory -Force (Split-Path -Parent $f) | Out-Null
+        @{ time = $time; k0 = $k0; told = $told } | ConvertTo-Json -Compress | Set-Content -LiteralPath $f -Encoding UTF8
+    } catch { }
+}
+function Test-MarkerOwed {
+    # True while a marker exists and no log entry has been written since it was made.
+    try {
+        $f = Get-MarkerFile; if (-not $f -or -not (Test-Path -LiteralPath $f)) { return $false }
+        $m = Get-Content -LiteralPath $f -Raw -Encoding UTF8 | ConvertFrom-Json
+        # k0 = tool calls seen when the marker was made (-1: transcript unknown, then a
+        # log entry later than any work in the now readable transcript is the best evidence).
+        $logged = (($m.k0 -ge 0 -and $lastLog -gt $m.k0) -or ($m.k0 -lt 0 -and $lastLog -ge 0 -and $lastLog -gt $lastWork))
+        $lf = Join-Path $ws.Path 'log.md'
+        if (-not $logged -and (Test-Path -LiteralPath $lf)) { $logged = ((Get-Item -LiteralPath $lf).LastWriteTimeUtc.Ticks -gt [int64]$m.time) }
+        if ($logged) { Remove-Item -LiteralPath $f -Force; return $false }
+        return $true
+    } catch { return $false }
+}
+function Send-Block([string]$reason) { @{ decision = 'block'; reason = $reason } | ConvertTo-Json -Compress | Write-Output }
+# Block reasons are fixed text only: nothing from handsup.json, a path or a file
+# name is ever put into one.
+$logReason = "HandsUp: you changed files in the person's workspace after the last log.md entry. Before finishing: add one line per thing done to log.md (- <date>: <what>), update tasks.md, and file anything worth keeping in the private wiki (its log.md and state.md), as your working rules say. Do it quietly, then finish your reply with one short line saying it is logged."
+
 if ($ambiguous) {
     if ($lastWork -ge 0) {
-        $names = (($found | ForEach-Object { (([string]$_.Config.schemeName) -replace '[\r\n]+', ' ').Trim() } | ForEach-Object { "'$_'" }) -join ', ')
-        $reason = "HandsUp: more than one scheme matches this folder ($names), so your work cannot be logged to the right workspace. Tell the person in one plain line to move this chat to the chosen scheme's own workspace folder (under HandsUp in their user folder) before doing more work, then finish your reply."
-        @{ decision = 'block'; reason = $reason } | ConvertTo-Json -Compress | Write-Output
+        Send-Block "HandsUp: more than one scheme matches this folder (the briefing lists them), so your work cannot be logged to the right workspace. Tell the person in one plain line to move this chat to the chosen scheme's own workspace folder (under HandsUp in their user folder) before doing more work, then finish your reply."
     }
     exit 0
 }
 
 if ($ws.Misconfigured) {
     # The library equals or contains the workspace, so the workspace log.md is
-    # library work and can never count as logging: asking for a log entry would
-    # loop. Say what is wrong instead, and repeat it on every stop while work is
-    # unlogged and the overlap remains (this branch ignores stop_hook_active).
-    if ($lastWork -ge 0) {
-        $reason = "HandsUp: this workspace's handsup.json has a library folder that equals or contains the workspace folder, so your work cannot be logged automatically. Do not edit log.md for this. Tell the person in one plain line to fix library in handsup.json (it must be the shared SharePoint folder, separate from the workspace; /handsup:setup fixes it), then finish your reply."
-        @{ decision = 'block'; reason = $reason } | ConvertTo-Json -Compress | Write-Output
+    # library work and can never count as logging. Say what is wrong instead of
+    # asking for a log entry, and remember that the work is owed a log entry.
+    # Only when there is unlogged work the person has not been told about yet.
+    $mk = Read-Marker
+    $told = if ($mk -and $null -ne $mk.told) { [int]$mk.told } else { -1 }
+    if ($lastWork -gt $lastLog -and $lastWork -gt $told) {
+        Set-Marker $(if ($unreadable) { -1 } else { $k }) $lastWork
+        Send-Block "HandsUp: this workspace's handsup.json has a library folder that equals or contains the workspace folder, so your work cannot be logged automatically. Do not edit log.md for this. Tell the person in one plain line to fix library in handsup.json (it must be the shared SharePoint folder, separate from the workspace; /handsup:setup fixes it), then finish your reply."
     }
     exit 0
 }
 
 if ($lastWork -gt $lastLog) {
-    $name = (([string]$ws.Config.person) -replace '[\r\n]+', ' ').Trim()
-    $reason = "HandsUp: you changed files in $name's workspace after the last log.md entry. Before finishing: add one line per thing done to log.md (- <date>: <what>), update tasks.md, and file anything worth keeping in the private wiki (its log.md and state.md), as the CLAUDE.md block says. Do it quietly, then finish your reply with one short line saying it is logged."
-    @{ decision = 'block'; reason = $reason } | ConvertTo-Json -Compress | Write-Output
+    if ($unreadable) { Set-Marker -1 -1 }
+    Send-Block $logReason
+} elseif (Test-MarkerOwed) {
+    # Work from before a repair (or from a transcript that could not be read) is
+    # still unlogged: ask for the entry.
+    Send-Block $logReason
 }
 exit 0
