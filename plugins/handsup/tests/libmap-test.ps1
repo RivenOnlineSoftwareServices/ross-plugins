@@ -1,0 +1,648 @@
+# libmap-test.ps1 - tests the plugin's scripts that take inputs (library-map,
+# changed-files, docx-to-text, new-letter, xlsx-lookup).
+#
+# No input is ever on a command line (text typed into a command can break out of
+# its quotes; Windows PowerShell 5.1 treats the curly quotes U+2018 to U+201B as
+# quote marks). The tests therefore (1) run the SHIPPED commands: they are
+# extracted from the skills' SKILL.md text (and the register lookup from the
+# wiki-claude.md template), with ${CLAUDE_PLUGIN_ROOT} replaced by the plugin
+# folder with forward slashes (as Claude Code does on Windows), and run in Git
+# Bash and in Windows PowerShell; and (2) check each script's validation errors
+# and exit codes.
+#
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File libmap-test.ps1 -Root <scratch folder> [-Skills <skills folder>]
+param([Parameter(Mandatory = $true)][string]$Root, [string]$Skills = '')
+$ErrorActionPreference = 'Stop'
+$fail = 0
+function Check($name, $cond) { if ($cond) { "PASS $name" } else { "FAIL $name"; $script:fail++ } }
+
+$plug = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$scriptsDir = Join-Path $plug 'scripts'
+$plugFwd = $plug -replace '\\', '/'
+if (-not $Skills) { $Skills = Join-Path $plug 'skills' }
+if (-not (Test-Path -LiteralPath (Join-Path $scriptsDir 'library-map.ps1'))) { 'FAIL could not find scripts\library-map.ps1'; exit 1 }
+
+# The scratch folder is wiped on every run: refuse one this test did not create.
+$rootMarker = '.handsup-test-scratch'
+# Normalise FIRST (so C:\x\.. is seen as C:\), then refuse a drive root or a share root.
+if (-not $Root -or $Root -notmatch '^([A-Za-z]:[\\/]|\\\\)') { 'REFUSED: -Root must be a full path to a scratch folder.'; exit 2 }
+try { $Root = [IO.Path]::GetFullPath($Root) } catch { 'REFUSED: -Root is not a valid path.'; exit 2 }
+if ($Root.TrimEnd('\') -eq [IO.Path]::GetPathRoot($Root).TrimEnd('\')) { 'REFUSED: -Root is a drive root or share root, not a scratch folder.'; exit 2 }
+$Root = $Root.TrimEnd('\')
+if ((Test-Path -LiteralPath $Root) -and (@(Get-ChildItem -LiteralPath $Root -Force -ErrorAction SilentlyContinue).Count -gt 0) -and -not (Test-Path -LiteralPath (Join-Path $Root $rootMarker))) {
+    "REFUSED: $Root is not empty and is not a HandsUp test scratch folder (no $rootMarker file); nothing was deleted."; exit 2
+}
+# cmd's rmdir removes a junction without going into it (Windows PowerShell
+# 5.1's Remove-Item -Recurse follows junctions, so a rerun could fail or
+# delete what a junction points to).
+if (Test-Path -LiteralPath $Root) { cmd /c rmdir /s /q "`"$Root`"" | Out-Null }
+New-Item -ItemType Directory -Force $Root | Out-Null
+Set-Content -LiteralPath (Join-Path $Root $rootMarker) 'HandsUp script tests: this folder is wiped on every run.'
+$realProfile = $env:USERPROFILE
+$hu = Join-Path $Root 'HandsUp'
+$wsDir = Join-Path $hu 'ws'
+New-Item -ItemType Directory -Force $wsDir | Out-Null
+$reqFile = Join-Path $hu 'request.json'
+$q = [string][char]0x2019   # a curly quote, built from its code point
+
+function Write-Req($obj) {
+    # What Claude does with the Write tool: a JSON file at a fixed place.
+    $t = if ($obj -is [string]) { $obj } else { $obj | ConvertTo-Json -Compress }
+    [IO.File]::WriteAllText($reqFile, $t, (New-Object Text.UTF8Encoding $false))
+}
+function Run-Script([string]$name, [string]$cwd = $Root) {
+    # A script run with nothing on its command line, from $cwd.
+    $env:USERPROFILE = $Root
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    Push-Location -LiteralPath $cwd
+    $o = (powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptsDir "$name.ps1") 2>&1 | Out-String)
+    $script:lastExit = $LASTEXITCODE
+    Pop-Location; $ErrorActionPreference = $old; $env:USERPROFILE = $realProfile
+    return $o
+}
+
+# ---- Shipped commands ----
+$bash = @('C:\Program Files\Git\bin\bash.exe', 'C:\Program Files (x86)\Git\bin\bash.exe') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+. (Join-Path $scriptsDir 'launcher.ps1')
+function Launcher([string]$name) {
+    # The one command form the skills ship: powershell ... -EncodedCommand <base64>. It reads the ACTIVE install from
+    # installed_plugins.json, checks it sits under the plugin cache and runs exactly that install's scripts\<name>.ps1.
+    # No plugin path is ever substituted or typed into command text, and base64 has nothing to quote.
+    return (Get-HandsUpLauncher $name)
+}
+function Get-Shipped([string]$skill, [string]$script) {
+    # The fixed command a skill tells Claude to run for this script, or $null when its text does not hold it.
+    # <skills>\<skill>\SKILL.md, or a drafts folder holding <skill>-SKILL.md files.
+    $f = Join-Path $Skills "$skill\SKILL.md"
+    if (-not (Test-Path -LiteralPath $f)) { $f = Join-Path $Skills "$skill-SKILL.md" }
+    if (-not (Test-Path -LiteralPath $f)) { return $null }
+    $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8
+    $cmd = Launcher $script
+    if ($t.Contains([string][char]96 + $cmd + [string][char]96)) { return $cmd }
+    return $null
+}
+function Run-Command([string]$cmd, [string]$shell, [string]$cwd = $Root) {
+    # Runs command text as the named tool would: bash through a script file, PowerShell through -EncodedCommand
+    # (both avoid the native-argument quoting of Windows PowerShell 5.1 altering the text under test).
+    $env:USERPROFILE = $Root
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    Push-Location -LiteralPath $cwd
+    if ($shell -eq 'bash') {
+        $sh = Join-Path $Root 'cmd.sh'
+        [IO.File]::WriteAllText($sh, ($cmd + "`n"), (New-Object Text.UTF8Encoding $false))
+        $o = (& $bash ($sh -replace '\\', '/') 2>&1 | Out-String)
+    } else {
+        # The exit status of the command is passed on (a bare -EncodedCommand reports only 0 or 1).
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd + '; exit $LASTEXITCODE'))
+        $o = (powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand $enc 2>&1 | Out-String)
+    }
+    $script:lastExit = $LASTEXITCODE
+    Pop-Location; $ErrorActionPreference = $old; $env:USERPROFILE = $realProfile
+    return $o
+}
+$shells = @('powershell'); if ($bash) { $shells += 'bash' } else { 'SKIP bash: Git Bash not found, shipped commands run in PowerShell only' }
+
+# The plugin cache the launcher searches ($env:USERPROFILE\.claude\plugins\cache\ross\handsup), faked inside the scratch folder.
+function Set-InstallRecord([string]$profileDir, $entries) {
+    # installed_plugins.json (version 2) with plugins["handsup@ross"] = $entries (a list of hashtables), or no entry when $null.
+    $plugins = @{ 'other@x' = @(@{ scope = 'user'; installPath = 'C:\elsewhere' }) }
+    if ($null -ne $entries) { $plugins['handsup@ross'] = @($entries) }
+    $dir = Join-Path $profileDir '.claude\plugins'
+    [void][IO.Directory]::CreateDirectory($dir)
+    [IO.File]::WriteAllText((Join-Path $dir 'installed_plugins.json'), (@{ version = 2; plugins = $plugins } | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))
+}
+function New-FakeCache([string]$profileDir, [string]$version = '0.3.0') {
+    # The real scripts copied into <profile>\.claude\plugins\cache\ross\handsup\<version>, recorded as the active install.
+    $c = Join-Path $profileDir ".claude\plugins\cache\ross\handsup\$version"
+    New-Item -ItemType Directory -Force $c | Out-Null
+    Copy-Item -LiteralPath $scriptsDir -Destination (Join-Path $c 'scripts') -Recurse
+    Set-InstallRecord $profileDir @(@{ scope = 'user'; installPath = $c; version = $version })
+}
+New-FakeCache $Root
+
+# ---- Fixture: a library with a junction to the outside, a hidden folder, a deep tree, an archive, names that must never appear ----
+$lib = Join-Path $Root 'lib'; $outside = Join-Path $Root 'outside'
+New-Item -ItemType Directory -Force (Join-Path $lib 'A\b2\c3\d4'), (Join-Path $lib 'A\.hid\B'), (Join-Path $lib 'Old Archive\x'), (Join-Path $outside 'secret-folder') | Out-Null
+Set-Content (Join-Path $lib 'A\Smith ID 8001015009087.pdf') 'x'
+Set-Content (Join-Path $lib 'A\Notice to Mr. Jones') 'x'
+Set-Content (Join-Path $lib 'A\.Unit12_Brown') 'x'
+Set-Content (Join-Path $lib 'A\Notice.Maria') 'x'
+Set-Content (Join-Path $lib 'A\Account.12345') 'x'
+attrib +h (Join-Path $lib 'A\.hid') | Out-Null
+cmd /c mklink /J (Join-Path $lib 'A\jx') $outside | Out-Null
+
+# 1. library-map through the shipped command, in each shell.
+foreach ($sh in $shells) {
+    $cmd = Get-Shipped 'setup' 'library-map'
+    Check "setup/SKILL.md ships a fixed library-map command ($sh)" ($cmd -and $cmd -notmatch 'CLAUDE_PLUGIN_ROOT' -and $cmd -notmatch '<')
+    if (-not $cmd) { continue }
+    Write-Req @{ script = 'library-map'; library = $lib }
+    $o = Run-Command $cmd $sh
+    Check "library-map via the shipped command ($sh): scanned, exit 0" ($script:lastExit -eq 0 -and $o -match '(?s)BEGIN FOLDER NAMES.*\bA\b.*END FOLDER NAMES')
+    Check "library-map ($sh): the request file is used once and removed" (-not (Test-Path -LiteralPath $reqFile))
+    $o = Run-Command $cmd $sh
+    Check "library-map ($sh): run again without a new request: REQUEST ERROR, exit 2, nothing scanned" ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: no request file' -and $o -notmatch 'BEGIN FOLDER NAMES')
+}
+
+function Scan([string]$libPath) { Write-Req @{ script = 'library-map'; library = $libPath }; return (Run-Script 'library-map') }
+$o = Scan $lib
+Check 'library-map: hidden folder is listed' ($o -match 'A\\\.hid\\B')
+Check 'library-map: junction named, not followed' ($o -match '(?m)^A\\jx\s.*not followed' -and $o -notmatch 'secret-folder')
+Check 'library-map: INCOMPLETE line for the link' ($o -match 'INCOMPLETE: 1 folder link')
+Check 'library-map: DEEPER line for level 4' ($o -match 'DEEPER: 1 folder')
+Check 'library-map: archive not looked into' ($o -match 'archive, not looked into' -and $o -notmatch 'Old Archive\\x')
+Check 'library-map: no file name in the output' ($o -notmatch 'Smith' -and $o -notmatch '8001015009087')
+Check 'library-map: no part of a file name as a type' ($o -notmatch 'Jones' -and $o -notmatch 'Unit12' -and $o -notmatch 'Brown' -and $o -notmatch '(?i)maria' -and $o -notmatch '12345' -and $o -match 'other 4')
+Check 'library-map: folder names sit between the markers' ($o -match '(?s)BEGIN FOLDER NAMES.*\bA\b.*END FOLDER NAMES')
+
+# A library that is itself a link, or sits under a linked folder, is refused.
+cmd /c mklink /J (Join-Path $Root 'rootlink') $lib | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $Root 'realparent\Scheme\A') | Out-Null
+cmd /c mklink /J (Join-Path $Root 'jparent') (Join-Path $Root 'realparent') | Out-Null
+$o = Scan (Join-Path $Root 'rootlink')
+Check 'library-map: linked root refused, nothing scanned' ($o -match 'LINK ROOT' -and $o -notmatch '(?m)^A\s')
+$o = Scan (Join-Path $Root 'jparent\Scheme')
+Check 'library-map: library under a linked parent refused' ($o -match 'LINK ROOT' -and $o -notmatch '(?m)^A\s')
+$o = Scan (Join-Path $Root 'realparent\Scheme')
+Check 'library-map: same library through its real path is scanned' ($script:lastExit -eq 0 -and $o -notmatch 'LINK ROOT' -and $o -match '(?m)^A\s+0')
+$o = Scan (Join-Path $lib 'Old Archive')
+Check 'library-map: archive root refused' ($o -match 'ARCHIVE ROOT' -and $o -notmatch '(?m)^x\s')
+
+# Curly quotes and injection-shaped names are plain data: never part of any command text.
+$curly = Join-Path $Root ("St Mary" + $q + "s")
+New-Item -ItemType Directory -Force (Join-Path $curly 'Z') | Out-Null
+$o = Scan $curly
+Check 'library-map: a library named with a curly quote is scanned' ($o -match '(?m)^Z\s' -and $script:lastExit -eq 0 -and $o -notmatch 'ParserError|missing the terminator')
+$inj = Join-Path $Root ("Scheme" + $q + "; Write-Output INJECTED; #")
+New-Item -ItemType Directory -Force (Join-Path $inj 'Z') | Out-Null
+$o = Scan $inj
+Check 'library-map: an injection-shaped library name runs nothing' ($o -match '(?m)^Z\s' -and $o -notmatch '(?m)^INJECTED')
+$injSub = Join-Path $lib ("B" + $q + "; Write-Output INJECTED; #")
+New-Item -ItemType Directory -Force $injSub | Out-Null
+$o = Scan $lib
+Check 'library-map: an injection-shaped folder name is only listed, between the markers' ($o -notmatch '(?m)^INJECTED' -and $o -match '(?s)BEGIN FOLDER NAMES.*INJECTED.*END FOLDER NAMES')
+Remove-Item -LiteralPath $injSub -Force
+
+# 2. Request validation: the actual error text and exit code for each bad request.
+function Check-Rejected([string]$what, [string]$script, [string]$expect) {
+    $o = Run-Script $script
+    Check "$script rejects $what (exit 2, '$expect', nothing done)" ($script:lastExit -eq 2 -and $o -match [regex]::Escape($expect) -and $o -match '^REQUEST ERROR' -and $o -notmatch 'BEGIN FOLDER NAMES')
+}
+if (Test-Path -LiteralPath $reqFile) { Remove-Item -LiteralPath $reqFile }
+Check-Rejected 'a missing request file' 'library-map' 'no request file'
+Write-Req '{ not json'
+Check-Rejected 'a request that is not JSON' 'library-map' 'could not be read'
+Write-Req '["a", "b"]'
+Check-Rejected 'a JSON array' 'library-map' 'not a JSON object'
+Write-Req @{ script = 'docx-to-text'; library = $lib }
+Check-Rejected 'a request written for another script' 'library-map' 'different script'
+Write-Req @{ script = 'library-map'; library = 'lib\relative' }
+Check-Rejected 'a relative library path' 'library-map' 'library must be a full path'
+Write-Req @{ script = 'library-map'; library = ($lib + [string][char]1 + "x") }
+Check-Rejected 'a library path with a control character' 'library-map' 'library must be a full path'
+Write-Req @{ script = 'library-map' }
+Check-Rejected 'a request with no library' 'library-map' 'library must be a full path'
+Write-Req @{ script = 'library-map'; library = $lib }
+(Get-Item -LiteralPath $reqFile).LastWriteTime = (Get-Date).AddMinutes(-20)
+Check-Rejected 'a request older than 15 minutes (a stale hand-over)' 'library-map' 'older than 15 minutes'
+foreach ($case in @(@(1440, 'dated in the future'), @(5, 'dated in the future'))) {
+    Write-Req @{ script = 'library-map'; library = $lib }
+    (Get-Item -LiteralPath $reqFile).LastWriteTime = (Get-Date).AddMinutes($case[0])
+    Check-Rejected "a request dated $($case[0]) minutes in the future" 'library-map' $case[1]
+}
+foreach ($case in @(@(16, 'older than 15 minutes'))) {
+    Write-Req @{ script = 'library-map'; library = $lib }
+    (Get-Item -LiteralPath $reqFile).LastWriteTime = (Get-Date).AddMinutes(-$case[0])
+    Check-Rejected "a request $($case[0]) minutes old" 'library-map' $case[1]
+}
+foreach ($ok in @(1, -1, -14)) {
+    Write-Req @{ script = 'library-map'; library = $lib }
+    (Get-Item -LiteralPath $reqFile).LastWriteTime = (Get-Date).AddMinutes($ok)
+    $o = Run-Script 'library-map'
+    Check "a request dated $ok minutes from now is accepted (clock skew of 2 minutes, 15 minutes old)" ($script:lastExit -eq 0 -and $o -match 'BEGIN FOLDER NAMES')
+}
+Write-Req @{ script = 'library-map'; library = $lib }
+$fs = [IO.File]::Open($reqFile, 'Open', 'ReadWrite', 'None')
+try { Check-Rejected 'a request file that cannot be read (locked)' 'library-map' 'could not be read' } finally { $fs.Dispose() }
+Check 'a request that could not be read is not used later either (still there, not scanned)' ((Test-Path -LiteralPath $reqFile))
+# A request that is read but cannot be removed is not used: a read-sharing handle without delete sharing stops the removal.
+$fs = [IO.File]::Open($reqFile, 'Open', 'Read', 'Read')
+try {
+    $o = Run-Script 'library-map'
+    Check 'a request that cannot be removed after reading is refused (exit 2, nothing scanned)' ($script:lastExit -eq 2 -and $o -match 'could not be removed' -and $o -notmatch 'BEGIN FOLDER NAMES')
+} finally { $fs.Dispose() }
+Remove-Item -LiteralPath $reqFile -ErrorAction SilentlyContinue
+
+# 3. changed-files: finds the workspace from the folder it runs in, reads library and days from handsup.json.
+$cfLib = Join-Path $Root ("Oak" + $q + "; Write-Output INJECTED; #")
+New-Item -ItemType Directory -Force $cfLib | Out-Null
+Set-Content (Join-Path $cfLib 'new file.txt') 'x'
+Set-Content (Join-Path $cfLib 'mid file.txt') 'x'
+(Get-Item (Join-Path $cfLib 'mid file.txt')).LastWriteTime = (Get-Date).AddDays(-10)
+Set-Content (Join-Path $cfLib 'old file.txt') 'x'
+(Get-Item (Join-Path $cfLib 'old file.txt')).LastWriteTime = (Get-Date).AddDays(-40)
+Set-Content (Join-Path $cfLib '~$temp.docx') 'x'
+function Write-Ws($library, $settings) {
+    $c = [ordered]@{ person = 'Bernard'; schemeName = 'CRE'; library = $library; settings = $settings }
+    ($c | ConvertTo-Json -Depth 5) | Set-Content -LiteralPath (Join-Path $wsDir 'handsup.json') -Encoding UTF8
+}
+Write-Ws $cfLib @{}
+foreach ($sh in $shells) {
+    $cmd = Get-Shipped 'start' 'changed-files'
+    Check "start/SKILL.md ships a fixed changed-files command ($sh)" ($cmd -and $cmd -notmatch 'CLAUDE_PLUGIN_ROOT' -and $cmd -notmatch '<')
+    if (-not $cmd) { continue }
+    $o = Run-Command $cmd $sh $wsDir
+    Check "changed-files via the shipped command ($sh): a curly-quote, injection-shaped library lists its recent file between markers" ($script:lastExit -eq 0 -and $o -match '(?s)BEGIN FILE NAMES.*new file\.txt.*END FILE NAMES' -and $o -notmatch '(?m)^INJECTED')
+    Check "changed-files ($sh): older and temp files are left out (default 7 days)" ($o -notmatch 'old file' -and $o -notmatch 'mid file' -and $o -notmatch '~\$temp')
+}
+$o = Run-Script 'changed-files' $cfLib
+Check 'changed-files: run from the library folder itself finds the same workspace' ($script:lastExit -eq 0 -and $o -match 'new file\.txt')
+Write-Ws $cfLib @{ changedFilesDays = 30 }
+$o = Run-Script 'changed-files' $wsDir
+Check 'changed-files: changedFilesDays 30 also lists the 10-day-old file' ($script:lastExit -eq 0 -and $o -match 'mid file' -and $o -notmatch 'old file')
+Write-Ws $cfLib @{ changedFilesDays = 0 }
+$o = Run-Script 'changed-files' $wsDir
+Check 'changed-files: changedFilesDays 0 is OFF, exit 0, no list' ($script:lastExit -eq 0 -and $o -match '^OFF:' -and $o -notmatch 'BEGIN FILE NAMES')
+foreach ($bad in @(99, -3, 'seven', 2.5)) {
+    Write-Ws $cfLib @{ changedFilesDays = $bad }
+    $o = Run-Script 'changed-files' $wsDir
+    Check "changed-files: changedFilesDays '$bad' is invalid, the default 7 is used (lists new, not the 10-day-old file), exit 0" ($script:lastExit -eq 0 -and $o -match 'new file' -and $o -notmatch 'mid file' -and $o -match 'last 7 days|new file')
+}
+Write-Ws (Join-Path $Root 'no such library') @{}
+$o = Run-Script 'changed-files' $wsDir
+Check 'changed-files: a library folder that is missing is NOT CHECKED, exit 2, never "no files changed"' ($script:lastExit -eq 2 -and $o -match 'NOT CHECKED: the library folder was not found' -and $o -notmatch 'no files changed')
+$o = Run-Script 'changed-files' $Root
+Check 'changed-files: a folder that is not a workspace is NOT CHECKED, exit 2' ($script:lastExit -eq 2 -and $o -match 'NOT CHECKED: this folder is not a HandsUp workspace')
+Write-Ws $cfLib @{}
+$ws2 = Join-Path $hu 'ws2'; New-Item -ItemType Directory -Force $ws2 | Out-Null
+Copy-Item (Join-Path $wsDir 'handsup.json') (Join-Path $ws2 'handsup.json')
+$o = Run-Script 'changed-files' $cfLib
+Check 'changed-files: two workspaces name the library: NOT CHECKED, exit 2' ($script:lastExit -eq 2 -and $o -match 'NOT CHECKED: more than one scheme matches')
+Remove-Item -LiteralPath $ws2 -Recurse -Force
+# An unreadable folder: the enumeration is incomplete, so it is never reported as "no files".
+$cfLib2 = Join-Path $Root 'cflib2'
+New-Item -ItemType Directory -Force (Join-Path $cfLib2 'ok'), (Join-Path $cfLib2 'locked') | Out-Null
+Set-Content (Join-Path $cfLib2 'locked\hidden.txt') 'x'
+Write-Ws $cfLib2 @{}
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+icacls (Join-Path $cfLib2 'locked') /deny "${me}:(RD)" | Out-Null
+try {
+    $o = Run-Script 'changed-files' $wsDir
+    Check 'changed-files: an unreadable folder: NOT CHECKED (incomplete), exit 2, not "no files changed"' ($script:lastExit -eq 2 -and $o -match 'NOT CHECKED \(incomplete\)' -and $o -notmatch '(?m)^\(no files changed')
+} finally { icacls (Join-Path $cfLib2 'locked') /remove:d "$me" | Out-Null }
+
+# 4. docx-to-text, new-letter and xlsx-lookup through the shipped commands.
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function New-Zip([string]$path, $entries) {
+    if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Force }
+    $z = [IO.Compression.ZipFile]::Open($path, 'Create')
+    try {
+        foreach ($k in $entries.Keys) {
+            $e = $z.CreateEntry($k); $w = New-Object IO.StreamWriter($e.Open(), (New-Object Text.UTF8Encoding $false))
+            $w.Write($entries[$k]); $w.Dispose()
+        }
+    } finally { $z.Dispose() }
+}
+$wns = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+$ctDoc = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>'
+$relsDoc = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>'
+function New-Docx([string]$path, [string]$paras) {
+    $body = "<w:document $wns><w:body>$paras<w:sectPr/></w:body></w:document>"
+    New-Zip $path ([ordered]@{ '[Content_Types].xml' = $ctDoc; '_rels/.rels' = $relsDoc; 'word/document.xml' = $body })
+}
+$docs = Join-Path $Root 'docs'; New-Item -ItemType Directory -Force $docs | Out-Null
+$docxQ = Join-Path $docs ("O" + $q + "Brien rules.docx")
+New-Docx $docxQ '<w:p><w:r><w:t>Rule one text</w:t></w:r></w:p>'
+foreach ($sh in $shells) {
+    $cmd = Get-Shipped 'setup' 'docx-to-text'
+    Check "setup/SKILL.md ships a fixed docx-to-text command ($sh)" ($cmd -and $cmd -notmatch 'CLAUDE_PLUGIN_ROOT' -and $cmd -notmatch '<')
+    if (-not $cmd) { continue }
+    $outMd = Join-Path $docs "copy-$sh.md"
+    Write-Req @{ script = 'docx-to-text'; path = $docxQ; out = $outMd; replace = $false }
+    $o = Run-Command $cmd $sh
+    Check "docx-to-text via the shipped command ($sh): a curly-quote file name is read, copy written, exit 0" ($script:lastExit -eq 0 -and (Test-Path -LiteralPath $outMd) -and (Get-Content -LiteralPath $outMd -Raw) -match 'Rule one text')
+    Write-Req @{ script = 'docx-to-text'; path = $docxQ; out = $outMd; replace = $false }
+    $o = Run-Command $cmd $sh
+    Check "docx-to-text ($sh): an existing copy is not overwritten without replace (exit non-zero)" ($script:lastExit -ne 0 -and $o -match 'Refusing to overwrite')
+    Write-Req @{ script = 'docx-to-text'; path = $docxQ; out = $outMd; replace = $true }
+    $o = Run-Command $cmd $sh
+    Check "docx-to-text ($sh): replace true overwrites its own copy" ($script:lastExit -eq 0)
+}
+Write-Req @{ script = 'docx-to-text'; path = 'docs\relative.docx' }
+$o = Run-Script 'docx-to-text'
+Check 'docx-to-text rejects a relative path (exit 2, "path must be a full path to a .docx")' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: path must be a full path to a \.docx')
+Write-Req @{ script = 'docx-to-text'; path = $docxQ; out = 'rel.md' }
+$o = Run-Script 'docx-to-text'
+Check 'docx-to-text rejects a relative out (exit 2, "out must be a full path")' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: out must be a full path')
+
+# new-letter
+$letterhead = Join-Path $docs 'letterhead.docx'
+New-Docx $letterhead '<w:p><w:r><w:t>LETTERHEAD</w:t></w:r></w:p>'
+$draftDir = Join-Path $docs 'letters'; New-Item -ItemType Directory -Force $draftDir | Out-Null
+$draft = Join-Path $draftDir '_draft-1.txt'
+[IO.File]::WriteAllText($draft, ("title: Notice`nBody paragraph one`n> Quoted rule " + $q + "s text`n"), (New-Object Text.UTF8Encoding $false))
+foreach ($sh in $shells) {
+    $cmd = Get-Shipped 'letter' 'new-letter'
+    Check "letter/SKILL.md ships a fixed new-letter command ($sh)" ($cmd -and $cmd -notmatch 'CLAUDE_PLUGIN_ROOT' -and $cmd -notmatch '<')
+    if (-not $cmd) { continue }
+    Write-Req @{ script = 'new-letter'; template = $letterhead; content = $draft; outDir = $draftDir; baseName = "2026-12-09-test-$sh"; pdf = $false }
+    $o = Run-Command $cmd $sh
+    Check "new-letter via the shipped command ($sh): letter made, exit 0, prints its path" ($script:lastExit -eq 0 -and $o -match 'Letter: ' -and (Test-Path -LiteralPath (Join-Path $draftDir "2026-12-09-test-$sh.docx")))
+}
+Write-Req @{ script = 'new-letter'; template = $letterhead; content = $draft; outDir = $draftDir; baseName = '..\evil' }
+$o = Run-Script 'new-letter'
+Check 'new-letter rejects a base name holding a path (exit 2, "baseName must be a plain file name")' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: baseName must be a plain file name')
+Write-Req @{ script = 'new-letter'; template = 'letterhead.docx'; content = $draft; outDir = $draftDir; baseName = 'x' }
+$o = Run-Script 'new-letter'
+Check 'new-letter rejects a relative template (exit 2, "template must be a full path")' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: template must be a full path')
+
+# xlsx-lookup: through the shipped command in the wiki-claude.md template (the plugin cache folder is faked inside the scratch folder).
+$sheet = '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' +
+    '<row r="1"><c r="A1" t="inlineStr"><is><t>Erf</t></is></c><c r="B1" t="inlineStr"><is><t>Surname</t></is></c></row>' +
+    '<row r="2"><c r="A2"><v>12</v></c><c r="B2" t="inlineStr"><is><t>Smith</t></is></c></row>' +
+    '<row r="3"><c r="A3"><v>13</v></c><c r="B3" t="inlineStr"><is><t>O' + $q + 'Brien</t></is></c></row></sheetData></worksheet>'
+$xlsx = Join-Path $docs ("Register" + $q + "s.xlsx")
+New-Zip $xlsx ([ordered]@{
+    '[Content_Types].xml' = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>'
+    '_rels/.rels' = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+    'xl/workbook.xml' = '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Owners" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    'xl/_rels/workbook.xml.rels' = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
+    'xl/worksheets/sheet1.xml' = $sheet })
+# A drafts folder (-Skills) may hold wiki-claude.md next to the <skill>-SKILL.md files; otherwise the plugin's template is used.
+$tplFile = Join-Path $Skills 'wiki-claude.md'
+if (-not (Test-Path -LiteralPath $tplFile)) { $tplFile = Join-Path $plug 'templates\wiki-claude.md' }
+$tplText = Get-Content -LiteralPath $tplFile -Raw -Encoding UTF8
+$lookup = Launcher 'xlsx-lookup'
+$lm = [pscustomobject]@{ Success = $tplText.Contains([string][char]96 + $lookup + [string][char]96) }
+Check 'wiki-claude.md ships the fixed xlsx-lookup launcher (no register path or search text in it)' ($lm.Success -and $lookup -notmatch '-Path' -and $lookup -notmatch '-Find')
+if ($lm.Success) {
+    Write-Req @{ script = 'xlsx-lookup'; path = $xlsx; find = ('O' + $q + 'Brien') }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup via the shipped command: a curly-quote register name and search text work, exit 0' ($script:lastExit -eq 0 -and $o -match 'Brien' -and $o -notmatch 'Smith')
+    Write-Req @{ script = 'xlsx-lookup'; path = $xlsx; find = '12' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup: an erf number finds its row' ($script:lastExit -eq 0 -and $o -match 'Smith')
+    Write-Req @{ script = 'xlsx-lookup'; path = $xlsx; find = ("x" + [string][char]1 + "y") }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup rejects a control character in the search (exit 2, "find must be 1 to 100 characters")' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: find must be 1 to 100 characters')
+    Write-Req @{ script = 'xlsx-lookup'; path = $xlsx; find = '12'; max = 500 }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup rejects max 500 (exit 2, "max must be 1 to 50")' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: max must be 1 to 50')
+    foreach ($badMax in @('"many"', '1.5', '0', '-1', '51', 'true', 'null', '[3]', '99999999999999999999999999', '1e999')) {
+        Write-Req ('{"script": "xlsx-lookup", "path": ' + (ConvertTo-Json $xlsx -Compress) + ', "find": "12", "max": ' + $badMax + '}')
+        $o = Run-Command $lookup 'powershell'
+        Check "xlsx-lookup rejects max $badMax through REQUEST ERROR (exit 2, 'max must be 1 to 50')" ($script:lastExit -eq 2 -and $o -match $(if ($badMax -eq '1e999') { '^REQUEST ERROR: (max must be 1 to 50|the request file could not be read)' } else { '^REQUEST ERROR: max must be 1 to 50' }))
+    }
+    foreach ($goodMax in @('1', '50')) {
+        Write-Req ('{"script": "xlsx-lookup", "path": ' + (ConvertTo-Json $xlsx -Compress) + ', "find": "12", "max": ' + $goodMax + '}')
+        $o = Run-Command $lookup 'powershell'
+        Check "xlsx-lookup accepts max $goodMax" ($script:lastExit -eq 0 -and $o -match 'Smith')
+    }
+    Write-Req @{ script = 'xlsx-lookup'; path = 'Register.xlsx'; find = '12' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup rejects a relative register path (exit 2)' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: path must be a full path')
+}
+
+# 4b. Install paths holding shell metacharacters (Codex PR #6 round 2, item 1). The shipped launcher never holds the
+# plugin path (it finds the plugin under %USERPROFILE%), so a profile or install folder named with $( ) $HOME, a
+# backtick or a curly quote changes nothing: the script runs, and nothing in the name is executed.
+$savedRoot = $Root; $savedReq = $reqFile
+$dlr = [string][char]36; $btk = [string][char]96
+foreach ($pn in @(("p" + $dlr + "(touch pwned.txt)"), ("p" + $dlr + "(calc)"), ("p" + $dlr + "HOME"), ("p" + $btk + "x" + $btk), ("p" + $q + "s"), ("p" + [char]0x2018 + "s"))) {
+    $prof = Join-Path $savedRoot $pn
+    [void][IO.Directory]::CreateDirectory((Join-Path $prof 'HandsUp'))
+    $cdir = Join-Path $prof '.claude\plugins\cache\ross\handsup\0.3.0\scripts'
+    [void][IO.Directory]::CreateDirectory($cdir)
+    foreach ($sf in [IO.Directory]::GetFiles($scriptsDir)) { [IO.File]::Copy($sf, (Join-Path $cdir ([IO.Path]::GetFileName($sf)))) }
+    Set-InstallRecord $prof @(@{ scope = 'user'; installPath = (Split-Path $cdir -Parent); version = '0.3.0' })
+    foreach ($sh in $shells) {
+        $Root = $prof; $reqFile = Join-Path $prof 'HandsUp\request.json'
+        $cmd = Launcher 'library-map'   # the launcher itself, so this check does not depend on the skill text
+        Write-Req @{ script = 'library-map'; library = $lib }
+        $o = Run-Command $cmd $sh
+        $pwned = ([IO.File]::Exists((Join-Path $prof 'pwned.txt')) -or [IO.File]::Exists((Join-Path $savedRoot 'pwned.txt')))
+        $Root = $savedRoot; $reqFile = $savedReq
+        Check "install path '$pn' ($sh): the launcher still runs the script (exit 0, scanned) and nothing in the name was executed" ($cmd -and $script:lastExit -eq 0 -and $o -match 'BEGIN FOLDER NAMES' -and -not $pwned)
+    }
+}
+
+# 4c. Which install runs (Codex PR #6 round 3). The launcher runs the ACTIVE install recorded in installed_plugins.json,
+# never "the newest match under the cache". Every case below uses stand-in scripts that print which one ran and exit
+# with their own code, so the tests assert WHICH script ran and WHAT exit code came back, in each shell.
+function New-Profile([string]$tag) {
+    $pf = Join-Path $savedRoot "prof-$tag"
+    [void][IO.Directory]::CreateDirectory((Join-Path $pf 'HandsUp'))
+    return $pf
+}
+function New-Install([string]$pf, [string]$version, [string]$body, [string]$name = 'library-map') {
+    # <profile>\.claude\plugins\cache\ross\handsup\<version>\scripts\<name>.ps1 holding $body; returns the install folder.
+    $inst = Join-Path $pf ".claude\plugins\cache\ross\handsup\$version"
+    $sd = Join-Path $inst 'scripts'
+    [void][IO.Directory]::CreateDirectory($sd)
+    Copy-Item -LiteralPath (Join-Path $scriptsDir 'run.ps1') -Destination $sd -Force   # stage 2 of the launcher
+    [IO.File]::WriteAllText((Join-Path $sd "$name.ps1"), $body, (New-Object Text.UTF8Encoding $false))
+    return $inst
+}
+function Test-Launch([string]$what, [string]$pf, [string]$expectOut, [int]$expectExit, [string]$notOut = $null) {
+    foreach ($sh in $shells) {
+        $script:Root = $pf
+        $o = Run-Command (Launcher 'library-map') $sh
+        $script:Root = $savedRoot
+        $okOut = ($o -match $expectOut) -and (-not $notOut -or $o -notmatch $notOut)
+        Check "launcher ($sh): $what -> exit $expectExit" ($script:lastExit -eq $expectExit -and $okOut)
+    }
+}
+$ran = { param($v, $code) "'RAN $v'; exit $code" }
+
+# Several cached versions, the newest by LastWriteTime is NOT the active one: the active one (0.2.3) runs, its exit code comes back.
+$pf = New-Profile 'multi'
+$a = New-Install $pf '0.2.2' (& $ran '0.2.2' 5)
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 7)
+$c = New-Install $pf '0.2.4' (& $ran '0.2.4' 9)
+(Get-Item -LiteralPath (Join-Path $c 'scripts\library-map.ps1')).LastWriteTime = (Get-Date).AddDays(1)
+(Get-Item -LiteralPath (Join-Path $a 'scripts\library-map.ps1')).LastWriteTime = (Get-Date).AddDays(-1)
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+Test-Launch 'three cached versions, the active one (0.2.3, not the newest) runs and its code 7 is returned' $pf 'RAN 0.2.3' 7 'RAN 0.2.[24]'
+# The record names 0.2.4 instead: that one runs (the record, not age or name order, decides).
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $c; version = '0.2.4' })
+Test-Launch 'the record naming 0.2.4 makes 0.2.4 run (code 9)' $pf 'RAN 0.2.4' 9 'RAN 0.2.[23]'
+# installPath written with forward slashes and a trailing slash still resolves to the same install.
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = (($b -replace '\\', '/') + '/'); version = '0.2.3' })
+Test-Launch 'a forward-slash installPath with a trailing slash runs the same install' $pf 'RAN 0.2.3' 7
+
+# A newer look-alike nested inside the active install (scripts\sub\library-map.ps1, sub\scripts\library-map.ps1): ignored.
+$pf = New-Profile 'nested'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+foreach ($d in @('scripts\sub', 'sub\scripts', 'scripts\library-map.ps1.d')) {
+    [void][IO.Directory]::CreateDirectory((Join-Path $b $d))
+    $nf = Join-Path $b "$d\library-map.ps1"
+    [IO.File]::WriteAllText($nf, (& $ran 'NESTED' 3), (New-Object Text.UTF8Encoding $false))
+    (Get-Item -LiteralPath $nf).LastWriteTime = (Get-Date).AddDays(2)
+}
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+Test-Launch 'a newer nested look-alike is ignored; the install''s own scripts\library-map.ps1 runs (code 0)' $pf 'RAN 0.2.3' 0 'NESTED'
+# A script that ends without an exit statement is exit 0; one that exits 2 reports 2.
+$pf = New-Profile 'codes'
+$b = New-Install $pf '0.2.3' "'quiet'"
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+Test-Launch 'a script with no exit statement returns 0' $pf 'quiet' 0
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 2)
+Test-Launch 'a script exiting 2 returns 2' $pf 'RAN 0.2.3' 2
+
+# Launch failures: each prints LAUNCH ERROR, exits nonzero (never 0, never a script's own 0/1/2) and runs nothing.
+$pf = New-Profile 'norecord'
+[void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
+Test-Launch 'no installed_plugins.json' $pf 'LAUNCH ERROR: .*installed_plugins\.json' 91 'RAN'
+$pf = New-Profile 'badjson'
+[void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
+[void][IO.Directory]::CreateDirectory((Join-Path $pf '.claude\plugins'))
+[IO.File]::WriteAllText((Join-Path $pf '.claude\plugins\installed_plugins.json'), '{ not json', (New-Object Text.UTF8Encoding $false))
+Test-Launch 'installed_plugins.json is not valid JSON' $pf 'LAUNCH ERROR: \S.{5,}' 91 'RAN'
+$pf = New-Profile 'noentry'
+[void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
+Set-InstallRecord $pf $null
+Test-Launch 'no handsup@ross entry' $pf 'LAUNCH ERROR: \S.{5,}' 92 'RAN'
+$pf = New-Profile 'projonly'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+Set-InstallRecord $pf @(@{ scope = 'project'; installPath = $b; version = '0.2.3' })
+Test-Launch 'only a project-scope entry (stage 1 finds no user install)' $pf 'LAUNCH ERROR: \S.{5,}' 92 'RAN'
+$pf = New-Profile 'userproj'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' }, @{ scope = 'project'; installPath = $b; version = '0.2.3' })
+Test-Launch 'a user AND a project entry (the project copy would run the user copy: refused)' $pf 'LAUNCH ERROR: a project install of HandsUp is not supported' 95 'RAN'
+$pf = New-Profile 'localscope'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' }, @{ scope = 'local'; installPath = $b; version = '0.2.3' })
+Test-Launch 'a user AND a local-scope entry: refused too' $pf 'LAUNCH ERROR: a project install of HandsUp is not supported' 95 'RAN'
+$pf = New-Profile 'twouser'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0); $b2 = New-Install $pf '0.2.4' (& $ran '0.2.4' 0)
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' }, @{ scope = 'user'; installPath = $b2; version = '0.2.4' })
+Test-Launch 'two user entries (ambiguous)' $pf 'LAUNCH ERROR: \S.{5,}' 92 'RAN'
+$pf = New-Profile 'relative'
+[void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = '.claude\plugins\cache\ross\handsup\0.2.3'; version = '0.2.3' })
+Test-Launch 'a relative installPath' $pf 'LAUNCH ERROR: installPath is not a drive path' 92 'RAN'
+# Outside the cache root: a sibling folder, a parent, a '..' escape, an unrelated folder, the root itself.
+$pf = New-Profile 'outside'
+$good = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+$evil = New-Install $pf '..\handsup-evil\0.2.3' (& $ran 'EVIL' 0)
+$evilFull = [IO.Path]::GetFullPath($evil)
+$root = Join-Path $pf '.claude\plugins\cache\ross\handsup'
+$other = Join-Path $pf 'elsewhere'; [void](New-Install $pf '..\..\..\..\..\elsewhere' (& $ran 'EVIL' 0))
+foreach ($case in @(
+        @('a sibling folder (handsup-evil)', $evilFull),
+        @('a ".." escape out of the cache', ($good + '\..\..\handsup-evil\0.2.3')),
+        @('an unrelated folder', $other),
+        @('the cache root itself', $root),
+        @('the parent of the cache root', (Split-Path $root -Parent)))) {
+    Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $case[1]; version = '0.2.3' })
+    Test-Launch "installPath outside the cache: $($case[0])" $pf 'LAUNCH ERROR: outside' 93 'RAN|EVIL'
+}
+# No matching script: the active install exists but holds no scripts\library-map.ps1 (a same-named file elsewhere is not used).
+$pf = New-Profile 'noscript'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0) 'changed-files'
+[void][IO.Directory]::CreateDirectory((Join-Path $b 'sub'))
+[IO.File]::WriteAllText((Join-Path $b 'sub\library-map.ps1'), (& $ran 'WRONG' 0), (New-Object Text.UTF8Encoding $false))
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+Test-Launch 'the active install has no scripts\library-map.ps1' $pf 'LAUNCH ERROR: missing .*library-map.ps1' 94 'RAN|WRONG'
+$pf = New-Profile 'nocache'
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = (Join-Path $pf '.claude\plugins\cache\ross\handsup\0.2.3'); version = '0.2.3' })
+Test-Launch 'the plugin cache folder does not exist (run.ps1 not found)' $pf 'LAUNCH ERROR: .*run.ps1' 94 'RAN'
+
+# Stage 1 stays small enough for a skill edit (the pop-up limit), and every shipped command is one -EncodedCommand.
+foreach ($n in @('library-map', 'changed-files', 'docx-to-text', 'new-letter', 'xlsx-lookup')) {
+    $len = ((Launcher $n) -split ' ')[-1].Length
+    Check "stage-1 command for $n is at most 1200 base64 characters (it is $len)" ($len -le 1200)
+}
+# An unknown name, or a name that tries to leave scripts\, fails closed in stage 2 and runs nothing, in each shell.
+$pf = New-Profile 'unknown'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+foreach ($bad in @('bogus', 'Library-Map', 'library-map.ps1', ('..' + [char]92 + 'evil'), 'run')) {
+    [IO.File]::WriteAllText((Join-Path $b 'scripts\bogus.ps1'), (& $ran 'BOGUS' 0), (New-Object Text.UTF8Encoding $false))
+    Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+    foreach ($sh in $shells) {
+        $script:Root = $pf
+        $o = Run-Command (Get-HandsUpLauncher $bad) $sh
+        $script:Root = $savedRoot
+        Check "stage 1 with the name '$bad' ($sh): LAUNCH ERROR unknown script name, exit 94, nothing ran" ($script:lastExit -eq 94 -and $o -match 'LAUNCH ERROR: unknown script name' -and $o -notmatch 'RAN|BOGUS')
+    }
+}
+# A run.ps1 that is not the recorded install's own (a copy elsewhere in the cache, or outside it) refuses: exit 93.
+$pf = New-Profile 'tamper'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+$other = New-Install $pf '0.9.9' (& $ran '0.9.9' 0)
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+$stray = Join-Path $pf 'stray\scripts'; [void][IO.Directory]::CreateDirectory($stray)
+Copy-Item -LiteralPath (Join-Path $scriptsDir 'run.ps1') -Destination $stray -Force
+foreach ($rp in @((Join-Path $other 'scripts\run.ps1'), (Join-Path $stray 'run.ps1'))) {
+    $script:Root = $pf
+    $o = Run-Command ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $rp.Replace([string][char]92, '/') + '" library-map') 'powershell'
+    $script:Root = $savedRoot
+    Check "run.ps1 outside the recorded install ($(Split-Path (Split-Path $rp -Parent) -Parent | Split-Path -Leaf)) refuses: exit 93, nothing ran" ($script:lastExit -eq 93 -and $o -match 'LAUNCH ERROR: run.ps1 is not in the recorded install' -and $o -notmatch 'RAN')
+}
+# ... and the recorded install's own run.ps1, called directly, does run its script.
+$script:Root = $pf
+$o = Run-Command ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + (Join-Path $b 'scripts\run.ps1').Replace([string][char]92, '/') + '" library-map') 'powershell'
+$script:Root = $savedRoot
+Check 'the recorded install''s own run.ps1 runs its script (RAN 0.2.3, exit 0)' ($script:lastExit -eq 0 -and $o -match 'RAN 0.2.3')
+
+# 5. Sweep: no skill or template tells Claude to put an input on a command line.
+$texts = @(Get-ChildItem -LiteralPath $Skills -Recurse -Filter '*SKILL.md' | ForEach-Object { $_.FullName }) + @(Get-ChildItem -LiteralPath (Join-Path $plug 'templates') -Recurse -File -Filter '*.md' | Where-Object { $_.Name -ne 'wiki-claude.md' -or -not (Test-Path -LiteralPath (Join-Path $Skills 'wiki-claude.md')) } | ForEach-Object { $_.FullName }) + @(Get-ChildItem -LiteralPath $Skills -File -Filter 'wiki-claude.md' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+$bad = @()
+$quoteChars = "'" + [string][char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B
+function Test-FixedCommand([string]$span) {
+    # One COMPLETE command, compared whole and case-sensitively: exactly one of the fixed launchers, with
+    # nothing before or after it (no extra argument, switch, second command or prefix).
+    foreach ($n in @('library-map', 'changed-files', 'docx-to-text', 'new-letter', 'xlsx-lookup', '<script>')) { if ($span -ceq (Launcher $n)) { return $true } }
+    return $false
+}
+# The checker itself: the fixed commands pass, and every one of these (an appended argument of any kind, a
+# second command, a prefix) fails.
+$okCmd = Launcher 'library-map'
+Check 'sweep checker: the fixed command passes' (Test-FixedCommand $okCmd)
+foreach ($neg in @(($okCmd + " 'C:\evil'"), ($okCmd + ' C:\evil'), ($okCmd + ' evil'), ($okCmd + ' -Verbose'), ($okCmd + ' -Path x'), ($okCmd + '; calc'), ($okCmd + ' | more'), ('echo hi; ' + $okCmd), (Launcher 'other-script'), ($okCmd -replace 'EncodedCommand d', 'EncodedCommand e'),($okCmd -replace 'Bypass', 'Bypass -Foo'), ($okCmd + (' ' + [char]10 + 'x')))) {
+    Check "sweep checker rejects: $neg" (-not (Test-FixedCommand $neg))
+}
+foreach ($f in $texts) {
+    $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8
+    # Every inline code span that holds a command or a script name must be exactly one fixed command.
+    foreach ($m in [regex]::Matches($t, '`([^`\r\n]+)`')) {
+        $span = $m.Groups[1].Value
+        if (($span -match '\.ps1' -or $span -match '(?i)^\s*powershell\b' -or $span -match '(?i)\bpowershell -') -and -not (Test-FixedCommand $span)) { $bad += "$(Split-Path $f -Leaf): $span" }
+    }
+    # A command outside a code span (or a fenced block) is not a fixed command either.
+    $rest = [regex]::Replace($t, '`([^`\r\n]+)`', '')
+    foreach ($m in [regex]::Matches($rest, '(?m)^.*(\.ps1|powershell -).*$')) { $bad += "$(Split-Path $f -Leaf) (outside a code span): $($m.Value.Trim())" }
+    if ($t -match '\$lib\s*=\s*''<library>''' -or $t -match 'double every single quote' -or $t -match ('double every [' + $quoteChars + ']')) { $bad += "$(Split-Path $f -Leaf): inline quoting advice or inline library path" }
+}
+Check "no SKILL.md or template puts an input in a command line ($($bad.Count) found: $($bad -join ' || '))" ($bad.Count -eq 0)
+
+# Codex PR #6 round 5, P2: wherever a fixed command is given, a failed run (LAUNCH ERROR, REQUEST ERROR, nonzero exit) must
+# be reported with the exact error line and never read as "no changes", "no results" or "done".
+$noRule = @()
+foreach ($f in $texts) {
+    $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8
+    if ($t -notmatch '-EncodedCommand ') { continue }
+    # Name a skill by its folder: every skill file is SKILL.md, so the leaf alone never matched '^setup'.
+    $leaf = Split-Path $f -Leaf; if ($leaf -eq 'SKILL.md') { $leaf = (Split-Path (Split-Path $f -Parent) -Leaf) + '/SKILL.md' }
+    if ($t -notmatch 'LAUNCH ERROR' -or $t -notmatch 'REQUEST ERROR' -or $t -notmatch 'nonzero' -or $t -notmatch 'failed or did not complete' -or $t -notmatch 'never infer') { $noRule += $leaf; continue }
+    # One rule sentence per command in start, letter and the wiki template (setup states it once and refers to it).
+    $cmds = [regex]::Matches($t, '`powershell [^`]*-EncodedCommand [^`]+`').Count
+    $rules = [regex]::Matches($t, 'never infer "no (changes|results)"').Count
+    if ($leaf -notmatch '^setup' -and $rules -lt $cmds) { $noRule += "$leaf ($cmds commands, $rules rule sentences)" }
+    if ($leaf -match '^setup') { $refs = [regex]::Matches($t, 'see the rule under Fixed commands').Count; if ($refs -lt $cmds) { $noRule += "$leaf ($cmds commands, $refs references)" } }
+}
+Check "every fixed command carries the failed-run rule ($($noRule -join ', '))" ($noRule.Count -eq 0)
+
+# Codex PR #6 round 1, item 1: the scratch-root guard normalises first, then refuses a drive root, a share root, or a folder this test did not create.
+$guard = Join-Path $Root 'guard-root'
+New-Item -ItemType Directory -Force $guard | Out-Null
+Set-Content (Join-Path $guard 'precious.txt') 'keep me'
+foreach ($sneaky in @('C:\hu-guard-none\..', 'C:/hu-guard-none/../', 'C:\', '\\localhost\c$', $guard, (Join-Path $guard 'sub\..'))) {
+    $g = (powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Root $sneaky 2>&1 | Out-String); $gExit = $LASTEXITCODE
+    Check "-Root '$sneaky' is refused (exit 2) and nothing is deleted" ($gExit -eq 2 -and $g -match 'REFUSED' -and (Test-Path -LiteralPath (Join-Path $guard 'precious.txt')))
+}
+
+"FAILURES: $fail"
+exit $fail

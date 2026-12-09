@@ -8,14 +8,14 @@
   skills store in the workspace's rules/ folder.
   Works on Windows PowerShell 5.1 and PowerShell 7; needs nothing installed.
 
-.PARAMETER Path
+  Request field "Path" (see below):
   The .docx file to read.
 
-.PARAMETER Out
+  Request field "Out" (see below):
   Optional. Where to write the Markdown (UTF-8). Without it the Markdown is written to the console.
   An existing file is only replaced with -Replace (used for the plugin's own copies in rules\).
 
-.PARAMETER Replace
+  Request field "Replace" (see below):
   Allow -Out to replace an existing file. The new text is written to a temporary file first and then swapped in.
 
 .OUTPUTS
@@ -24,12 +24,20 @@
   Markdown text: "# " for Title/Heading 1, "## " for Heading 2, "### " for Heading 3, "- " for list items,
   plain lines for everything else. Empty paragraphs are dropped. Side effect: writes -Out when given.
 #>
-param(
-  [Parameter(Mandatory = $true)][string]$Path,
-  [string]$Out,
-  [switch]$Replace
-)
+$Path = ''; $Out = ''; $Replace = $false
 $ErrorActionPreference = 'Stop'
+# The command line carries no inputs (text typed into a command can break out of
+# its quotes): with no parameters the inputs come from the request file Claude
+# wrote with the Write tool (see Read-HandsUpRequest in handsup-find.ps1).
+. (Join-Path $PSScriptRoot 'handsup-find.ps1')
+function Stop-Request([string]$why) { Write-Output "REQUEST ERROR: $why"; exit 2 }
+if ($true) {
+  $req = Read-HandsUpRequest 'docx-to-text'
+  if (-not $req.Ok) { Stop-Request $req.Error }
+  $Path = [string]$req.Data.path; $Out = [string]$req.Data.out; $Replace = ($req.Data.replace -eq $true)
+  if (-not (Test-RequestPath $Path)) { Stop-Request 'path must be a full path to a .docx' }
+  if ($Out -and -not (Test-RequestPath $Out)) { Stop-Request 'out must be a full path' }
+}
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 # Open the .docx (a zip) read-only and load its main document part.
