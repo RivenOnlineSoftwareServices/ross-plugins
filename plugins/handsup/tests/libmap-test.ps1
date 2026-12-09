@@ -63,12 +63,12 @@ function Run-Script([string]$name, [string]$cwd = $Root) {
 
 # ---- Shipped commands ----
 $bash = @('C:\Program Files\Git\bin\bash.exe', 'C:\Program Files (x86)\Git\bin\bash.exe') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+. (Join-Path $scriptsDir 'launcher.ps1')
 function Launcher([string]$name) {
-    # The one command form the skills ship: it finds the plugin folder itself, so no plugin path is ever
-    # substituted or typed into command text (an install path with $ ( ) a backtick or a curly quote cannot
-    # change what runs). Written out here on purpose, so the skill text and the Stop hook are held to it.
-    $bs = [string][char]92; $dl = [string][char]36
-    return "powershell -NoProfile -ExecutionPolicy Bypass -Command '& (Get-ChildItem -LiteralPath ${dl}env:USERPROFILE${bs}.claude${bs}plugins${bs}cache${bs}ross${bs}handsup -Recurse -Filter $name.ps1 | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName; exit ${dl}LASTEXITCODE'"
+    # The one command form the skills ship: powershell ... -EncodedCommand <base64>. It reads the ACTIVE install from
+    # installed_plugins.json, checks it sits under the plugin cache and runs exactly that install's scripts\<name>.ps1.
+    # No plugin path is ever substituted or typed into command text, and base64 has nothing to quote.
+    return (Get-HandsUpLauncher $name)
 }
 function Get-Shipped([string]$skill, [string]$script) {
     # The fixed command a skill tells Claude to run for this script, or $null when its text does not hold it.
@@ -103,10 +103,20 @@ function Run-Command([string]$cmd, [string]$shell, [string]$cwd = $Root) {
 $shells = @('powershell'); if ($bash) { $shells += 'bash' } else { 'SKIP bash: Git Bash not found, shipped commands run in PowerShell only' }
 
 # The plugin cache the launcher searches ($env:USERPROFILE\.claude\plugins\cache\ross\handsup), faked inside the scratch folder.
-function New-FakeCache([string]$profileDir) {
-    $c = Join-Path $profileDir '.claude\plugins\cache\ross\handsup\0.3.0'
+function Set-InstallRecord([string]$profileDir, $entries) {
+    # installed_plugins.json (version 2) with plugins["handsup@ross"] = $entries (a list of hashtables), or no entry when $null.
+    $plugins = @{ 'other@x' = @(@{ scope = 'user'; installPath = 'C:\elsewhere' }) }
+    if ($null -ne $entries) { $plugins['handsup@ross'] = @($entries) }
+    $dir = Join-Path $profileDir '.claude\plugins'
+    [void][IO.Directory]::CreateDirectory($dir)
+    [IO.File]::WriteAllText((Join-Path $dir 'installed_plugins.json'), (@{ version = 2; plugins = $plugins } | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))
+}
+function New-FakeCache([string]$profileDir, [string]$version = '0.3.0') {
+    # The real scripts copied into <profile>\.claude\plugins\cache\ross\handsup\<version>, recorded as the active install.
+    $c = Join-Path $profileDir ".claude\plugins\cache\ross\handsup\$version"
     New-Item -ItemType Directory -Force $c | Out-Null
     Copy-Item -LiteralPath $scriptsDir -Destination (Join-Path $c 'scripts') -Recurse
+    Set-InstallRecord $profileDir @(@{ scope = 'user'; installPath = $c; version = $version })
 }
 New-FakeCache $Root
 
@@ -359,7 +369,10 @@ New-Zip $xlsx ([ordered]@{
     'xl/workbook.xml' = '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Owners" sheetId="1" r:id="rId1"/></sheets></workbook>'
     'xl/_rels/workbook.xml.rels' = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
     'xl/worksheets/sheet1.xml' = $sheet })
-$tplText = Get-Content -LiteralPath (Join-Path $plug 'templates\wiki-claude.md') -Raw -Encoding UTF8
+# A drafts folder (-Skills) may hold wiki-claude.md next to the <skill>-SKILL.md files; otherwise the plugin's template is used.
+$tplFile = Join-Path $Skills 'wiki-claude.md'
+if (-not (Test-Path -LiteralPath $tplFile)) { $tplFile = Join-Path $plug 'templates\wiki-claude.md' }
+$tplText = Get-Content -LiteralPath $tplFile -Raw -Encoding UTF8
 $lookup = Launcher 'xlsx-lookup'
 $lm = [pscustomobject]@{ Success = $tplText.Contains([string][char]96 + $lookup + [string][char]96) }
 Check 'wiki-claude.md ships the fixed xlsx-lookup launcher (no register path or search text in it)' ($lm.Success -and $lookup -notmatch '-Path' -and $lookup -notmatch '-Find')
@@ -402,6 +415,7 @@ foreach ($pn in @(("p" + $dlr + "(touch pwned.txt)"), ("p" + $dlr + "(calc)"), (
     $cdir = Join-Path $prof '.claude\plugins\cache\ross\handsup\0.3.0\scripts'
     [void][IO.Directory]::CreateDirectory($cdir)
     foreach ($sf in [IO.Directory]::GetFiles($scriptsDir)) { [IO.File]::Copy($sf, (Join-Path $cdir ([IO.Path]::GetFileName($sf)))) }
+    Set-InstallRecord $prof @(@{ scope = 'user'; installPath = (Split-Path $cdir -Parent); version = '0.3.0' })
     foreach ($sh in $shells) {
         $Root = $prof; $reqFile = Join-Path $prof 'HandsUp\request.json'
         $cmd = Launcher 'library-map'   # the launcher itself, so this check does not depend on the skill text
@@ -413,8 +427,122 @@ foreach ($pn in @(("p" + $dlr + "(touch pwned.txt)"), ("p" + $dlr + "(calc)"), (
     }
 }
 
+# 4c. Which install runs (Codex PR #6 round 3). The launcher runs the ACTIVE install recorded in installed_plugins.json,
+# never "the newest match under the cache". Every case below uses stand-in scripts that print which one ran and exit
+# with their own code, so the tests assert WHICH script ran and WHAT exit code came back, in each shell.
+function New-Profile([string]$tag) {
+    $pf = Join-Path $savedRoot "prof-$tag"
+    [void][IO.Directory]::CreateDirectory((Join-Path $pf 'HandsUp'))
+    return $pf
+}
+function New-Install([string]$pf, [string]$version, [string]$body, [string]$name = 'library-map') {
+    # <profile>\.claude\plugins\cache\ross\handsup\<version>\scripts\<name>.ps1 holding $body; returns the install folder.
+    $inst = Join-Path $pf ".claude\plugins\cache\ross\handsup\$version"
+    $sd = Join-Path $inst 'scripts'
+    [void][IO.Directory]::CreateDirectory($sd)
+    [IO.File]::WriteAllText((Join-Path $sd "$name.ps1"), $body, (New-Object Text.UTF8Encoding $false))
+    return $inst
+}
+function Test-Launch([string]$what, [string]$pf, [string]$expectOut, [int]$expectExit, [string]$notOut = $null) {
+    foreach ($sh in $shells) {
+        $script:Root = $pf
+        $o = Run-Command (Launcher 'library-map') $sh
+        $script:Root = $savedRoot
+        $okOut = ($o -match $expectOut) -and (-not $notOut -or $o -notmatch $notOut)
+        Check "launcher ($sh): $what -> exit $expectExit" ($script:lastExit -eq $expectExit -and $okOut)
+    }
+}
+$ran = { param($v, $code) "'RAN $v'; exit $code" }
+
+# Several cached versions, the newest by LastWriteTime is NOT the active one: the active one (0.2.3) runs, its exit code comes back.
+$pf = New-Profile 'multi'
+$a = New-Install $pf '0.2.2' (& $ran '0.2.2' 5)
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 7)
+$c = New-Install $pf '0.2.4' (& $ran '0.2.4' 9)
+(Get-Item -LiteralPath (Join-Path $c 'scripts\library-map.ps1')).LastWriteTime = (Get-Date).AddDays(1)
+(Get-Item -LiteralPath (Join-Path $a 'scripts\library-map.ps1')).LastWriteTime = (Get-Date).AddDays(-1)
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+Test-Launch 'three cached versions, the active one (0.2.3, not the newest) runs and its code 7 is returned' $pf 'RAN 0.2.3' 7 'RAN 0.2.[24]'
+# The record names 0.2.4 instead: that one runs (the record, not age or name order, decides).
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $c; version = '0.2.4' })
+Test-Launch 'the record naming 0.2.4 makes 0.2.4 run (code 9)' $pf 'RAN 0.2.4' 9 'RAN 0.2.[23]'
+# installPath written with forward slashes and a trailing slash still resolves to the same install.
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = (($b -replace '\\', '/') + '/'); version = '0.2.3' })
+Test-Launch 'a forward-slash installPath with a trailing slash runs the same install' $pf 'RAN 0.2.3' 7
+
+# A newer look-alike nested inside the active install (scripts\sub\library-map.ps1, sub\scripts\library-map.ps1): ignored.
+$pf = New-Profile 'nested'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+foreach ($d in @('scripts\sub', 'sub\scripts', 'scripts\library-map.ps1.d')) {
+    [void][IO.Directory]::CreateDirectory((Join-Path $b $d))
+    $nf = Join-Path $b "$d\library-map.ps1"
+    [IO.File]::WriteAllText($nf, (& $ran 'NESTED' 3), (New-Object Text.UTF8Encoding $false))
+    (Get-Item -LiteralPath $nf).LastWriteTime = (Get-Date).AddDays(2)
+}
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+Test-Launch 'a newer nested look-alike is ignored; the install''s own scripts\library-map.ps1 runs (code 0)' $pf 'RAN 0.2.3' 0 'NESTED'
+# A script that ends without an exit statement is exit 0; one that exits 2 reports 2.
+$pf = New-Profile 'codes'
+$b = New-Install $pf '0.2.3' "'quiet'"
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+Test-Launch 'a script with no exit statement returns 0' $pf 'quiet' 0
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 2)
+Test-Launch 'a script exiting 2 returns 2' $pf 'RAN 0.2.3' 2
+
+# Launch failures: each prints LAUNCH ERROR, exits nonzero (never 0, never a script's own 0/1/2) and runs nothing.
+$pf = New-Profile 'norecord'
+[void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
+Test-Launch 'no installed_plugins.json' $pf 'LAUNCH ERROR: installed_plugins.json is missing' 91 'RAN'
+$pf = New-Profile 'badjson'
+[void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
+[void][IO.Directory]::CreateDirectory((Join-Path $pf '.claude\plugins'))
+[IO.File]::WriteAllText((Join-Path $pf '.claude\plugins\installed_plugins.json'), '{ not json', (New-Object Text.UTF8Encoding $false))
+Test-Launch 'installed_plugins.json is not valid JSON' $pf 'LAUNCH ERROR: installed_plugins.json cannot be read' 91 'RAN'
+$pf = New-Profile 'noentry'
+[void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
+Set-InstallRecord $pf $null
+Test-Launch 'no handsup@ross entry' $pf 'LAUNCH ERROR: handsup@ross has no single user install' 92 'RAN'
+$pf = New-Profile 'projonly'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+Set-InstallRecord $pf @(@{ scope = 'project'; installPath = $b; version = '0.2.3' })
+Test-Launch 'only a project-scope entry' $pf 'LAUNCH ERROR: handsup@ross has no single user install' 92 'RAN'
+$pf = New-Profile 'twouser'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0); $b2 = New-Install $pf '0.2.4' (& $ran '0.2.4' 0)
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' }, @{ scope = 'user'; installPath = $b2; version = '0.2.4' })
+Test-Launch 'two user entries (ambiguous)' $pf 'LAUNCH ERROR: handsup@ross has no single user install' 92 'RAN'
+$pf = New-Profile 'relative'
+[void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = '.claude\plugins\cache\ross\handsup\0.2.3'; version = '0.2.3' })
+Test-Launch 'a relative installPath' $pf 'LAUNCH ERROR: installPath is not a drive path' 92 'RAN'
+# Outside the cache root: a sibling folder, a parent, a '..' escape, an unrelated folder, the root itself.
+$pf = New-Profile 'outside'
+$good = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+$evil = New-Install $pf '..\handsup-evil\0.2.3' (& $ran 'EVIL' 0)
+$evilFull = [IO.Path]::GetFullPath($evil)
+$root = Join-Path $pf '.claude\plugins\cache\ross\handsup'
+$other = Join-Path $pf 'elsewhere'; [void](New-Install $pf '..\..\..\..\..\elsewhere' (& $ran 'EVIL' 0))
+foreach ($case in @(
+        @('a sibling folder (handsup-evil)', $evilFull),
+        @('a ".." escape out of the cache', ($good + '\..\..\handsup-evil\0.2.3')),
+        @('an unrelated folder', $other),
+        @('the cache root itself', $root),
+        @('the parent of the cache root', (Split-Path $root -Parent)))) {
+    Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $case[1]; version = '0.2.3' })
+    Test-Launch "installPath outside the cache: $($case[0])" $pf 'LAUNCH ERROR: installPath is outside the plugin cache' 93 'RAN|EVIL'
+}
+# No matching script: the active install exists but holds no scripts\library-map.ps1 (a same-named file elsewhere is not used).
+$pf = New-Profile 'noscript'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0) 'changed-files'
+[void][IO.Directory]::CreateDirectory((Join-Path $b 'sub'))
+[IO.File]::WriteAllText((Join-Path $b 'sub\library-map.ps1'), (& $ran 'WRONG' 0), (New-Object Text.UTF8Encoding $false))
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+Test-Launch 'the active install has no scripts\library-map.ps1' $pf 'LAUNCH ERROR: missing .*library-map.ps1' 94 'RAN|WRONG'
+$pf = New-Profile 'nocache'
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = (Join-Path $pf '.claude\plugins\cache\ross\handsup\0.2.3'); version = '0.2.3' })
+Test-Launch 'the plugin cache folder does not exist' $pf 'LAUNCH ERROR: missing .*library-map.ps1' 94 'RAN'
+
 # 5. Sweep: no skill or template tells Claude to put an input on a command line.
-$texts = @(Get-ChildItem -LiteralPath $Skills -Recurse -Filter '*SKILL.md' | ForEach-Object { $_.FullName }) + @(Get-ChildItem -LiteralPath (Join-Path $plug 'templates') -Recurse -File -Filter '*.md' | ForEach-Object { $_.FullName })
+$texts = @(Get-ChildItem -LiteralPath $Skills -Recurse -Filter '*SKILL.md' | ForEach-Object { $_.FullName }) + @(Get-ChildItem -LiteralPath (Join-Path $plug 'templates') -Recurse -File -Filter '*.md' | Where-Object { $_.Name -ne 'wiki-claude.md' -or -not (Test-Path -LiteralPath (Join-Path $Skills 'wiki-claude.md')) } | ForEach-Object { $_.FullName }) + @(Get-ChildItem -LiteralPath $Skills -File -Filter 'wiki-claude.md' -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
 $bad = @()
 $quoteChars = "'" + [string][char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B
 function Test-FixedCommand([string]$span) {
@@ -427,7 +555,7 @@ function Test-FixedCommand([string]$span) {
 # second command, a prefix) fails.
 $okCmd = Launcher 'library-map'
 Check 'sweep checker: the fixed command passes' (Test-FixedCommand $okCmd)
-foreach ($neg in @(($okCmd + " 'C:\evil'"), ($okCmd + ' C:\evil'), ($okCmd + ' evil'), ($okCmd + ' -Verbose'), ($okCmd + ' -Path x'), ($okCmd + '; calc'), ($okCmd + ' | more'), ('echo hi; ' + $okCmd), ($okCmd -replace 'library-map', 'other-script'), ($okCmd -replace 'Bypass', 'Bypass -Foo'), ($okCmd + (' ' + [char]10 + 'x')))) {
+foreach ($neg in @(($okCmd + " 'C:\evil'"), ($okCmd + ' C:\evil'), ($okCmd + ' evil'), ($okCmd + ' -Verbose'), ($okCmd + ' -Path x'), ($okCmd + '; calc'), ($okCmd + ' | more'), ('echo hi; ' + $okCmd), (Launcher 'other-script'), ($okCmd -replace 'EncodedCommand J', 'EncodedCommand K'),($okCmd -replace 'Bypass', 'Bypass -Foo'), ($okCmd + (' ' + [char]10 + 'x')))) {
     Check "sweep checker rejects: $neg" (-not (Test-FixedCommand $neg))
 }
 foreach ($f in $texts) {

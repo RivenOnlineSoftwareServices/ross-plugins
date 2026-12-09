@@ -443,10 +443,12 @@ Check 'a user prompt that mentions tool_use or tool_result is still a turn bound
 # holds no path, so there is no path to forge and no ".." to resolve: any other command is judged by the normal rules.
 function ShellCall($cmd) { @{ type = 'tool_use'; name = 'Bash'; input = @{ command = $cmd } } }
 $bsl = [string][char]92; $dl = [string][char]36
-function Launcher([string]$name) {
-    # Written out here on purpose (not taken from the script), so a change to either side is caught.
-    return "powershell -NoProfile -ExecutionPolicy Bypass -Command '& (Get-ChildItem -LiteralPath ${dl}env:USERPROFILE${bsl}.claude${bsl}plugins${bsl}cache${bsl}ross${bsl}handsup -Recurse -Filter $name.ps1 | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName; exit ${dl}LASTEXITCODE'"
-}
+. (Join-Path $Scripts 'launcher.ps1')
+function Launcher([string]$name) { Get-HandsUpLauncher $name }
+# The launcher is one -EncodedCommand (base64: nothing to quote, the same in the Bash and PowerShell tools). Decode it and
+# hold it to what it must do, so the hook is not exempting an arbitrary blob.
+$decoded = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(((Launcher 'library-map') -split ' ')[-1]))
+Check 'the launcher reads the active install record and refuses an install outside the plugin cache' ($decoded -match 'installed_plugins.json' -and $decoded -match 'handsup@ross' -and $decoded -match 'outside the plugin cache' -and $decoded -notmatch 'Get-ChildItem' -and $decoded -notmatch 'LastWriteTime')
 foreach ($n in @('library-map', 'changed-files', 'xlsx-lookup')) {
     Check "the fixed $n launcher is read-only (does not block)" (-not (Stop-Run @($prompt1, (ShellCall (Launcher $n))) @{}).Trim())
 }
@@ -459,16 +461,19 @@ foreach ($evil in @(
         ($fixedLm + ' | tee z'),
         ('touch x' + [char]10 + $fixedLm),
         ($fixedLm + [char]10 + 'touch x'),
-        ($fixedLm -replace 'library-map', 'docx-to-text'),
-        ($fixedLm -replace 'library-map', 'new-letter'),
-        ($fixedLm -replace 'library-map', ('..' + $bsl + 'evil')),
-        ($fixedLm -replace 'cache', ('cache' + $bsl + '..')),
+        (Launcher 'docx-to-text'),
+        (Launcher 'new-letter'),
+        (Launcher ('..' + $bsl + 'evil')),
+        (Launcher 'library-map.ps1'),
         $fixedLm.ToUpperInvariant(),
         ($fixedLm -replace 'Bypass', 'Bypass -Foo'),
+        ($fixedLm -replace 'EncodedCommand ', 'EncodedCommand A'),
+        ($fixedLm -replace 'EncodedCommand J', 'EncodedCommand K'),
+        ("powershell -NoProfile -ExecutionPolicy Bypass -Command '& (Get-ChildItem -LiteralPath ${dl}env:USERPROFILE${bsl}.claude${bsl}plugins${bsl}cache${bsl}ross${bsl}handsup -Recurse -Filter library-map.ps1 | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName; exit ${dl}LASTEXITCODE'"),
         ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $dl + '(touch x)/scripts/library-map.ps1"'),
         ('powershell -NoProfile -ExecutionPolicy Bypass -File "C:/elsewhere/scripts/library-map.ps1"'),
         ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + ((Resolve-Path -LiteralPath $Scripts).Path -replace '\\', '/') + '/library-map.ps1"'))) {
-    Check "a command that only looks like a fixed launcher counts as work: $($evil -replace '\s+', ' ')" ((Stop-Run @($prompt1, (ShellCall $evil)) @{}) -match 'block')
+    Check "a command that only looks like a fixed launcher counts as work: $(($evil -replace '\s+', ' ').Substring(0, [Math]::Min(70, $evil.Length))) ... #$($evil.GetHashCode())" ((Stop-Run @($prompt1, (ShellCall $evil)) @{}) -match 'block')
 }
 
 # Item 6: the block reason has one unambiguous order, and nothing after the log.

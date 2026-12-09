@@ -24,6 +24,7 @@
 
 $ErrorActionPreference = 'SilentlyContinue'
 . (Join-Path $PSScriptRoot 'handsup-find.ps1')
+. (Join-Path $PSScriptRoot 'launcher.ps1')   # the fixed launcher commands the skills ship (the read-only exception below)
 $tok = 'HandsUp stop-check:'
 
 $inp = $null
@@ -92,12 +93,12 @@ function Test-ReadOnly([string]$cmd) {
     # The plugin's own read-only scripts (library map, changed files, register lookup),
     # run exactly as the skills say, only read.
     # Only one of three EXACT fixed launcher commands (the skills' text), compared as whole
-    # strings, case-sensitively. The launcher holds no path: it finds the plugin folder
-    # itself, so there is no path to forge, no '..' to resolve and nothing to expand.
+    # strings, case-sensitively. The launcher is base64 (no quoting to break), reads the active
+    # install from installed_plugins.json and runs exactly that install's scripts\<name>.ps1.
     # Anything else (an extra argument, another script name, a chained command) is not
     # an exception and goes through the normal rules below.
     foreach ($n in @('library-map', 'changed-files', 'xlsx-lookup')) {
-        if ($cmd.Trim() -ceq ("powershell -NoProfile -ExecutionPolicy Bypass -Command '& (Get-ChildItem -LiteralPath `$env:USERPROFILE\.claude\plugins\cache\ross\handsup -Recurse -Filter $n.ps1 | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName; exit `$LASTEXITCODE'")) { return $true }
+        if ($cmd.Trim() -ceq (Get-HandsUpLauncher $n)) { return $true }
     }
     if ($c -match '[<>(){}`]') { return $false }
     # A single & also separates commands in Bash (ls & rm x), so it splits too.
