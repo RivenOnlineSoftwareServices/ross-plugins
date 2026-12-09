@@ -39,7 +39,13 @@ if ($true) {
   $d = $req.Data
   $Path = [string]$d.path; $Find = [string]$d.find
   if ($d.keyHeader) { $KeyHeader = [string]$d.keyHeader }
-  if ($d.max) { $Max = [int]$d.max }
+  if ($d.PSObject.Properties.Name -contains 'max') {
+    # Checked before any cast: only a whole number from 1 to 50 is accepted.
+    $m = $d.max
+    $isNum = ($m -is [int] -or $m -is [long] -or $m -is [double] -or $m -is [decimal])
+    if (-not $isNum -or [math]::Floor([double]$m) -ne [double]$m -or [double]$m -lt 1 -or [double]$m -gt 50) { Stop-Request 'max must be 1 to 50' }
+    $Max = [int]$m
+  }
   if (-not (Test-RequestPath $Path)) { Stop-Request 'path must be a full path to the register' }
   if ($Find.Length -lt 1 -or $Find.Length -gt 100 -or $Find -match '[\x00-\x1F]') { Stop-Request 'find must be 1 to 100 characters with no control characters' }
   if ($Max -lt 1 -or $Max -gt 50) { Stop-Request 'max must be 1 to 50' }

@@ -91,7 +91,17 @@ function Test-ReadOnly([string]$cmd) {
     $c = $cmd.ToLowerInvariant()
     # The plugin's own read-only scripts (library map, changed files, register lookup),
     # run exactly as the skills say, only read.
-    if ($c.Trim() -match '^powershell(.exe)? -noprofile -executionpolicy bypass -file "[^"]*[/\\]scripts[/\\](library-map|changed-files|xlsx-lookup)\.ps1"$') { return $true }
+    # Only the exact fixed command, for a script in THIS plugin's own scripts folder
+    # (compared after normalising), and only when the text holds no shell
+    # metacharacter or expansion ($ ` ; | & > < or a line break): otherwise the
+    # shell could run something else before the script starts.
+    if ($c -notmatch '[$`;|&<>%\r\n]') {
+        $fx = [regex]::Match($c.Trim(), '^powershell(?:\.exe)? -noprofile -executionpolicy bypass -file "([^"]+)"\z')
+        if ($fx.Success) {
+            $own = Get-NormalPath $PSScriptRoot
+            foreach ($n in @('library-map', 'changed-files', 'xlsx-lookup')) { if ((Get-NormalPath $fx.Groups[1].Value) -eq "$own\$n.ps1") { return $true } }
+        }
+    }
     if ($c -match '[<>(){}`]') { return $false }
     # A single & also separates commands in Bash (ls & rm x), so it splits too.
     foreach ($seg in ($c -split '&&|\|\||[;|&\r\n]')) {
@@ -124,8 +134,17 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
     $isCall = ($line.IndexOf('"tool_use"') -ge 0)
     $isResult = ($line.IndexOf('"tool_result"') -ge 0)
     if (-not $isCall -and -not $isResult) {
-        if ($line.IndexOf($tok) -ge 0 -and $line.IndexOf('"type":"assistant"') -lt 0) { $blocks++; continue }
-        if ($line.IndexOf('"type":"user"') -ge 0) { $blocks = 0; $turnStart = $k }
+        if ($line.IndexOf('"type":"user"') -lt 0) { continue }
+        # Only a PARSED user record counts. Claude Code writes Stop-hook feedback as a
+        # user record with isMeta true whose text starts "Stop hook feedback:"; a block
+        # of this hook also holds $tok. Any other meta record is ignored; a record
+        # without isMeta is a real prompt and starts a new turn (user text that merely
+        # holds $tok is a prompt, never a block).
+        $u = $null; try { $u = $line | ConvertFrom-Json } catch { continue }
+        $mc = $u.message.content
+        $txt = if ($mc -is [string]) { $mc } else { (@($mc) | ForEach-Object { if ($_.type -eq 'text') { [string]$_.text } }) -join "`n" }
+        if ($u.isMeta -eq $true) { if ($txt.StartsWith('Stop hook feedback:') -and $txt.Contains($tok)) { $blocks++ } }
+        else { $blocks = 0; $turnStart = $k }
         continue
     }
     if (-not $isCall) {
@@ -204,6 +223,6 @@ if ($ws.Misconfigured) {
 if ($lastWork -gt $lastLog -and $blocks -lt 2) {
     # Block reasons are fixed text only: nothing from handsup.json, a path or a
     # file name is ever put into one.
-    Send-Block "you changed files in the person's workspace after the last log.md entry. Before finishing: do any wiki filing and update tasks.md first, then add one line per thing done to log.md (- <date>: <what>) as the LAST write, and file anything worth keeping in the private wiki (its log.md and state.md) as your working rules say. Do it quietly, then finish your reply with one short line saying it is logged."
+    Send-Block "you changed files in the person's workspace after the last log.md entry. Before finishing, in this order: first do all the filing (the private wiki, as your working rules say) and update tasks.md; then, as the very LAST write, add one line per thing done to the workspace log.md (- <date>: <what>). Write nothing after it. Do it quietly, then finish your reply with one short line saying it is logged."
 }
 exit 0

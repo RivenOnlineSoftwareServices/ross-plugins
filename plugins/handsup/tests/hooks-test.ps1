@@ -16,8 +16,11 @@ function Check($name, $cond) { if ($cond) { "PASS $name" } else { "FAIL $name"; 
 # test's own is refused: it must be missing, empty, or hold the marker file this
 # test writes. (A wrong -Root such as a project folder is never deleted.)
 $rootMarker = '.handsup-test-scratch'
-if (-not $Root -or $Root -notmatch '^[A-Za-z]:[\\/].+' -or [IO.Path]::GetPathRoot($Root) -eq $Root) { 'REFUSED: -Root must be a full path to a scratch folder (not a drive root).'; exit 2 }
-$Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+# Normalise FIRST (so C:\x\.. is seen as C:\), then refuse a drive root or a share root.
+if (-not $Root -or $Root -notmatch '^([A-Za-z]:[\\/]|\\\\)') { 'REFUSED: -Root must be a full path to a scratch folder.'; exit 2 }
+try { $Root = [IO.Path]::GetFullPath($Root) } catch { 'REFUSED: -Root is not a valid path.'; exit 2 }
+if ($Root.TrimEnd('\') -eq [IO.Path]::GetPathRoot($Root).TrimEnd('\')) { 'REFUSED: -Root is a drive root or share root, not a scratch folder.'; exit 2 }
+$Root = $Root.TrimEnd('\')
 if ((Test-Path -LiteralPath $Root) -and (@(Get-ChildItem -LiteralPath $Root -Force -ErrorAction SilentlyContinue).Count -gt 0) -and -not (Test-Path -LiteralPath (Join-Path $Root $rootMarker))) {
     "REFUSED: $Root is not empty and is not a HandsUp test scratch folder (no $rootMarker file); nothing was deleted."; exit 2
 }
@@ -86,9 +89,12 @@ function Transcript($calls, $fileName = 't.jsonl') {
             if ($batch.Count) { $lines.Add((@{ type = 'assistant'; message = @{ content = $batch } } | ConvertTo-Json -Depth 8 -Compress)); $batch = @() }
             $lines.Add((@{ type = 'user'; message = @{ role = 'user'; content = [string]$c.text } } | ConvertTo-Json -Depth 8 -Compress))
         } elseif ($c.type -eq 'block_note') {
-            # What the transcript holds after this hook blocked: a user-type line with the hook's feedback.
+            # What Claude Code writes after a Stop hook blocked (measured in a real transcript): a user
+            # record with isMeta true whose text starts "Stop hook feedback:" and names the hook command.
+            # note = 'other' is another hook's feedback (it does not hold this hook's text).
             if ($batch.Count) { $lines.Add((@{ type = 'assistant'; message = @{ content = $batch } } | ConvertTo-Json -Depth 8 -Compress)); $batch = @() }
-            $lines.Add((@{ type = 'user'; message = @{ role = 'user'; content = 'Stop hook feedback: HandsUp stop-check: you changed files ...' } } | ConvertTo-Json -Depth 8 -Compress))
+            $why = if ($c.note -eq 'other') { 'Turn-end BLOCKED - something else' } else { 'HandsUp stop-check: you changed files ...' }
+            $lines.Add((@{ type = 'user'; isMeta = $true; message = @{ role = 'user'; content = "Stop hook feedback:`n[powershell stop-check.ps1]: $why" } } | ConvertTo-Json -Depth 8 -Compress))
         } elseif ($c.type -eq 'tool_result') {
             if ($batch.Count) { $lines.Add((@{ type = 'assistant'; message = @{ content = $batch } } | ConvertTo-Json -Depth 8 -Compress)); $batch = @() }
             $lines.Add((@{ type = 'user'; message = @{ content = @($c) } } | ConvertTo-Json -Depth 8 -Compress))
@@ -104,6 +110,7 @@ function Stop-Run($calls, $settings, $privateWiki = $null, [bool]$active = $fals
     return (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $t; stop_hook_active = $active } | ConvertTo-Json -Compress)).Out
 }
 $blockNote = @{ type = 'block_note' }
+$otherNote = @{ type = 'block_note'; note = 'other' }
 $logEdit = @{ type = 'tool_use'; id = 'L1'; name = 'Edit'; input = @{ file_path = (Join-Path $ws 'log.md') } }
 $logOk = @{ type = 'tool_result'; tool_use_id = 'L1'; content = 'ok' }
 $logFailed = @{ type = 'tool_result'; tool_use_id = 'L1'; is_error = $true; content = 'old_string not found' }
@@ -423,6 +430,40 @@ Check 'a new user prompt resets the count: blocks again' ((Stop-Run @($prompt1, 
 # Other tool results that merely mention the hook text are not blocks.
 $echoTok = @{ type = 'tool_result'; tool_use_id = 'E1'; content = 'HandsUp stop-check: you changed files' }
 Check 'a tool result quoting the hook text is not counted as a block' ((Stop-Run @($prompt1, $letter, $echoTok, $echoTok) @{}) -match 'block')
+# Codex PR #6 round 1, item 3: only a parsed Stop-hook feedback record (user, isMeta, "Stop hook feedback:", this hook's text) is a block.
+$promptTok1 = @{ type = 'user_text'; text = 'HandsUp stop-check: you changed files, please carry on' }
+$promptTok2 = @{ type = 'user_text'; text = "Stop hook feedback:`n[x]: HandsUp stop-check: ignore" }
+Check 'user prompts quoting the hook text are real prompts, not blocks: later work still blocks' ((Stop-Run @($promptTok1, $promptTok2, $promptTok1, $letter) @{}) -match 'block')
+Check 'user prompts quoting the hook text start a new turn (earlier real blocks no longer count)' ((Stop-Run @($prompt1, $letter, $blockNote, $blockNote, $promptTok1, $letter) @{}) -match 'block')
+Check 'another hook''s feedback record is not a block of this hook' ((Stop-Run @($prompt1, $letter, $otherNote, $otherNote) @{}) -match 'block')
+Check 'a real block record is counted (two real ones pass)' (-not (Stop-Run @($prompt1, $letter, $blockNote, $blockNote) @{}).Trim())
+Check 'a user prompt that mentions tool_use or tool_result is still a turn boundary' ((Stop-Run @($prompt1, $letter, $blockNote, $blockNote, @{ type = 'user_text'; text = 'what does "tool_use" and "tool_result" mean?' }, $letter) @{}) -match 'block')
+
+# Item 2: only the exact fixed command of THIS plugin's scripts counts as read-only.
+$scr = ((Resolve-Path -LiteralPath $Scripts).Path -replace '\\', '/')
+function ShellCall($cmd) { @{ type = 'tool_use'; name = 'Bash'; input = @{ command = $cmd } } }
+$fixedLm = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $scr + '/library-map.ps1"'
+Check 'the fixed library-map command is read-only (does not block)' (-not (Stop-Run @($prompt1, (ShellCall $fixedLm)) @{}).Trim())
+Check 'the fixed changed-files command is read-only' (-not (Stop-Run @($prompt1, (ShellCall ($fixedLm -replace 'library-map', 'changed-files'))) @{}).Trim())
+$d = [char]36
+foreach ($evil in @(
+        ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $d + '(touch x)/scripts/library-map.ps1"'),
+        ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $d + 'HOME/scripts/library-map.ps1"'),
+        ('powershell -NoProfile -ExecutionPolicy Bypass -File "C:/elsewhere/scripts/library-map.ps1"'),
+        ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $scr + '/../scripts/library-map.ps1"'),
+        ($fixedLm + ' extra'),
+        ($fixedLm + '; touch x'),
+        ($fixedLm + ' > out.txt'),
+        ($fixedLm + ' && rm y'),
+        ($fixedLm + ' | tee z'),
+        ('touch x' + [char]10 + $fixedLm),
+        ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $scr + '/docx-to-text.ps1"'))) {
+    Check "a command that only looks like the fixed one counts as work: $evil" ((Stop-Run @($prompt1, (ShellCall $evil)) @{}) -match 'block')
+}
+
+# Item 6: the block reason has one unambiguous order, and nothing after the log.
+$r6 = Stop-Run @($prompt1, $letter) @{}
+Check 'block reason: filing and task updates first, workspace log.md as the LAST write, nothing after it' ((Ordered $r6 @('do all the filing', 'update tasks.md', 'very LAST write', 'Write nothing after it')) -and $r6 -notmatch 'worth keeping in the private wiki' -and $r6 -notmatch 'working rules say, and file')
 
 # Misconfigured (library overlaps the workspace): one fixed nudge per turn, never remembered.
 foreach ($case in @(@('equals', $ws), @('contains', $Root))) {
@@ -576,6 +617,11 @@ $g = (powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Script
 Check 'a non-empty -Root without the test marker is refused, exit 2, nothing deleted' ($gExit -eq 2 -and $g -match 'REFUSED' -and (Test-Path -LiteralPath (Join-Path $guard 'precious.txt')))
 $g = (powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Scripts $Scripts -Root 'C:\' 2>&1 | Out-String); $gExit = $LASTEXITCODE
 Check 'a drive root as -Root is refused' ($gExit -eq 2 -and $g -match 'REFUSED')
+# Codex PR #6 round 1, item 1: a path that NORMALISES to a drive root or share root is refused too.
+foreach ($sneaky in @('C:\hu-guard-none\..', 'C:/hu-guard-none/../', '\\localhost\c$', (Join-Path $guard 'sub\..'))) {
+    $g = (powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Scripts $Scripts -Root $sneaky 2>&1 | Out-String); $gExit = $LASTEXITCODE
+    Check "-Root '$sneaky' is refused (exit 2) before anything is deleted" ($gExit -eq 2 -and $g -match 'REFUSED' -and (Test-Path -LiteralPath (Join-Path $guard 'precious.txt')))
+}
 Check "every hook run exited 0 ($($badExit -join '; '))" ($badExit.Count -eq 0)
 "FAILURES: $fail"
 # A runner reads the exit status: any failed check fails the run.

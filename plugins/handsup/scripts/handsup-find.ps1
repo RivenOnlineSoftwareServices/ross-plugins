@@ -105,7 +105,9 @@ function Read-HandsUpRequest([string]$script) {
     if (-not (Test-Path -LiteralPath $f)) { $r.Error = 'no request file (HandsUp\request.json) was written for this run'; return $r }
     try {
         $it = Get-Item -LiteralPath $f -ErrorAction Stop
-        if (((Get-Date) - $it.LastWriteTime).TotalMinutes -gt 15) { $r.Error = 'the request file is older than 15 minutes: write it again'; return $r }
+        $age = ((Get-Date) - $it.LastWriteTime).TotalMinutes
+        if ($age -gt 15) { $r.Error = 'the request file is older than 15 minutes: write it again'; return $r }
+        if ($age -lt -2) { $r.Error = 'the request file is dated in the future: write it again'; return $r }
         $d = Get-Content -LiteralPath $f -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json
     } catch { $r.Error = 'the request file could not be read'; return $r }
     if (-not $d -or $d -is [array] -or $d -is [string] -or $d.PSObject.TypeNames[0] -ne 'System.Management.Automation.PSCustomObject') { $r.Error = 'the request file is not a JSON object'; return $r }

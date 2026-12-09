@@ -24,8 +24,11 @@ if (-not (Test-Path -LiteralPath (Join-Path $scriptsDir 'library-map.ps1'))) { '
 
 # The scratch folder is wiped on every run: refuse one this test did not create.
 $rootMarker = '.handsup-test-scratch'
-if (-not $Root -or $Root -notmatch '^[A-Za-z]:[\\/].+' -or [IO.Path]::GetPathRoot($Root) -eq $Root) { 'REFUSED: -Root must be a full path to a scratch folder (not a drive root).'; exit 2 }
-$Root = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+# Normalise FIRST (so C:\x\.. is seen as C:\), then refuse a drive root or a share root.
+if (-not $Root -or $Root -notmatch '^([A-Za-z]:[\\/]|\\\\)') { 'REFUSED: -Root must be a full path to a scratch folder.'; exit 2 }
+try { $Root = [IO.Path]::GetFullPath($Root) } catch { 'REFUSED: -Root is not a valid path.'; exit 2 }
+if ($Root.TrimEnd('\') -eq [IO.Path]::GetPathRoot($Root).TrimEnd('\')) { 'REFUSED: -Root is a drive root or share root, not a scratch folder.'; exit 2 }
+$Root = $Root.TrimEnd('\')
 if ((Test-Path -LiteralPath $Root) -and (@(Get-ChildItem -LiteralPath $Root -Force -ErrorAction SilentlyContinue).Count -gt 0) -and -not (Test-Path -LiteralPath (Join-Path $Root $rootMarker))) {
     "REFUSED: $Root is not empty and is not a HandsUp test scratch folder (no $rootMarker file); nothing was deleted."; exit 2
 }
@@ -177,6 +180,22 @@ Check-Rejected 'a request with no library' 'library-map' 'library must be a full
 Write-Req @{ script = 'library-map'; library = $lib }
 (Get-Item -LiteralPath $reqFile).LastWriteTime = (Get-Date).AddMinutes(-20)
 Check-Rejected 'a request older than 15 minutes (a stale hand-over)' 'library-map' 'older than 15 minutes'
+foreach ($case in @(@(1440, 'dated in the future'), @(5, 'dated in the future'))) {
+    Write-Req @{ script = 'library-map'; library = $lib }
+    (Get-Item -LiteralPath $reqFile).LastWriteTime = (Get-Date).AddMinutes($case[0])
+    Check-Rejected "a request dated $($case[0]) minutes in the future" 'library-map' $case[1]
+}
+foreach ($case in @(@(16, 'older than 15 minutes'))) {
+    Write-Req @{ script = 'library-map'; library = $lib }
+    (Get-Item -LiteralPath $reqFile).LastWriteTime = (Get-Date).AddMinutes(-$case[0])
+    Check-Rejected "a request $($case[0]) minutes old" 'library-map' $case[1]
+}
+foreach ($ok in @(1, -1, -14)) {
+    Write-Req @{ script = 'library-map'; library = $lib }
+    (Get-Item -LiteralPath $reqFile).LastWriteTime = (Get-Date).AddMinutes($ok)
+    $o = Run-Script 'library-map'
+    Check "a request dated $ok minutes from now is accepted (clock skew of 2 minutes, 15 minutes old)" ($script:lastExit -eq 0 -and $o -match 'BEGIN FOLDER NAMES')
+}
 Write-Req @{ script = 'library-map'; library = $lib }
 $fs = [IO.File]::Open($reqFile, 'Open', 'ReadWrite', 'None')
 try { Check-Rejected 'a request file that cannot be read (locked)' 'library-map' 'could not be read' } finally { $fs.Dispose() }
@@ -345,6 +364,16 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $xlsx; find = '12'; max = 500 }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup rejects max 500 (exit 2, "max must be 1 to 50")' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: max must be 1 to 50')
+    foreach ($badMax in @('"many"', '1.5', '0', '-1', '51', 'true', 'null', '[3]', '99999999999999999999999999', '1e999')) {
+        Write-Req ('{"script": "xlsx-lookup", "path": ' + (ConvertTo-Json $xlsx -Compress) + ', "find": "12", "max": ' + $badMax + '}')
+        $o = Run-Command $lookup 'powershell'
+        Check "xlsx-lookup rejects max $badMax through REQUEST ERROR (exit 2, 'max must be 1 to 50')" ($script:lastExit -eq 2 -and $o -match '^REQUEST ERROR: (max must be 1 to 50|the request file could not be read)')
+    }
+    foreach ($goodMax in @('1', '50')) {
+        Write-Req ('{"script": "xlsx-lookup", "path": ' + (ConvertTo-Json $xlsx -Compress) + ', "find": "12", "max": ' + $goodMax + '}')
+        $o = Run-Command $lookup 'powershell'
+        Check "xlsx-lookup accepts max $goodMax" ($script:lastExit -eq 0 -and $o -match 'Smith')
+    }
     Write-Req @{ script = 'xlsx-lookup'; path = 'Register.xlsx'; find = '12' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup rejects a relative register path (exit 2)' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: path must be a full path')
@@ -354,17 +383,42 @@ if ($lm.Success) {
 $texts = @(Get-ChildItem -LiteralPath $Skills -Recurse -Filter '*SKILL.md' | ForEach-Object { $_.FullName }) + @(Get-ChildItem -LiteralPath (Join-Path $plug 'templates') -Recurse -File -Filter '*.md' | ForEach-Object { $_.FullName })
 $bad = @()
 $quoteChars = "'" + [string][char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B
+function Test-FixedCommand([string]$span) {
+    # One COMPLETE command, anchored at both ends: exactly one of the fixed commands, with nothing before
+    # or after it (no extra argument, switch, second command or prefix).
+    $a = $span -cmatch '^powershell -NoProfile -ExecutionPolicy Bypass -File "\$\{CLAUDE_PLUGIN_ROOT\}/scripts/(library-map|changed-files|docx-to-text|new-letter|xlsx-lookup|<script>)\.ps1"$'
+    $b = $span -cmatch '^\$s = Get-ChildItem -LiteralPath "\$env:USERPROFILE\\\.claude\\plugins\\cache\\ross\\handsup" -Recurse -Filter ''xlsx-lookup\.ps1'' \| Sort-Object LastWriteTime -Descending \| Select-Object -First 1; powershell -NoProfile -ExecutionPolicy Bypass -File \$s\.FullName$'
+    return ($a -or $b)
+}
+# The checker itself: the fixed commands pass, and every one of these (an appended argument of any kind, a
+# second command, a prefix) fails.
+$okCmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File "${CLAUDE_PLUGIN_ROOT}/scripts/library-map.ps1"'
+Check 'sweep checker: the fixed command passes' (Test-FixedCommand $okCmd)
+foreach ($neg in @(($okCmd + " 'C:\evil'"), ($okCmd + ' C:\evil'), ($okCmd + ' evil'), ($okCmd + ' -Verbose'), ($okCmd + ' -Path x'), ($okCmd + '; calc'), ($okCmd + ' | more'), ('echo hi; ' + $okCmd), ($okCmd -replace 'library-map', 'other-script'))) {
+    Check "sweep checker rejects: $neg" (-not (Test-FixedCommand $neg))
+}
 foreach ($f in $texts) {
     $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8
-    foreach ($m in [regex]::Matches($t, '(?m)^.*\.ps1.*$')) {
-        $l = $m.Value
-        # A script line may carry only the fixed command: nothing after the script path but the closing quote and backtick.
-        if ($l -match '-File\s' -and $l -notmatch '-File "\$\{CLAUDE_PLUGIN_ROOT\}/scripts/[a-z<>-]+\.ps1"`' -and $l -notmatch '-File \$s\.FullName`') { $bad += "$(Split-Path $f -Leaf): $($l.Trim())" }
-        if ($l -match '\.ps1[''"]?\s+-(Path|Name|Days|Find|Template|Content|OutDir|BaseName|Out|Replace|Pdf)\b') { $bad += "$(Split-Path $f -Leaf): $($l.Trim())" }
+    # Every inline code span that holds a command or a script name must be exactly one fixed command.
+    foreach ($m in [regex]::Matches($t, '`([^`\r\n]+)`')) {
+        $span = $m.Groups[1].Value
+        if (($span -match '\.ps1' -or $span -match '(?i)^\s*powershell\b' -or $span -match '(?i)\bpowershell -') -and -not (Test-FixedCommand $span)) { $bad += "$(Split-Path $f -Leaf): $span" }
     }
+    # A command outside a code span (or a fenced block) is not a fixed command either.
+    $rest = [regex]::Replace($t, '`([^`\r\n]+)`', '')
+    foreach ($m in [regex]::Matches($rest, '(?m)^.*(\.ps1|powershell -).*$')) { $bad += "$(Split-Path $f -Leaf) (outside a code span): $($m.Value.Trim())" }
     if ($t -match '\$lib\s*=\s*''<library>''' -or $t -match 'double every single quote' -or $t -match ('double every [' + $quoteChars + ']')) { $bad += "$(Split-Path $f -Leaf): inline quoting advice or inline library path" }
 }
 Check "no SKILL.md or template puts an input in a command line ($($bad.Count) found: $($bad -join ' || '))" ($bad.Count -eq 0)
+
+# Codex PR #6 round 1, item 1: the scratch-root guard normalises first, then refuses a drive root, a share root, or a folder this test did not create.
+$guard = Join-Path $Root 'guard-root'
+New-Item -ItemType Directory -Force $guard | Out-Null
+Set-Content (Join-Path $guard 'precious.txt') 'keep me'
+foreach ($sneaky in @('C:\hu-guard-none\..', 'C:/hu-guard-none/../', 'C:\', '\\localhost\c$', $guard, (Join-Path $guard 'sub\..'))) {
+    $g = (powershell -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -Root $sneaky 2>&1 | Out-String); $gExit = $LASTEXITCODE
+    Check "-Root '$sneaky' is refused (exit 2) and nothing is deleted" ($gExit -eq 2 -and $g -match 'REFUSED' -and (Test-Path -LiteralPath (Join-Path $guard 'precious.txt')))
+}
 
 "FAILURES: $fail"
 exit $fail
