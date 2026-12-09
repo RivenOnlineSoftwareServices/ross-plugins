@@ -505,7 +505,15 @@ Test-Launch 'no handsup@ross entry' $pf 'LAUNCH ERROR: handsup@ross has no singl
 $pf = New-Profile 'projonly'
 $b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
 Set-InstallRecord $pf @(@{ scope = 'project'; installPath = $b; version = '0.2.3' })
-Test-Launch 'only a project-scope entry' $pf 'LAUNCH ERROR: handsup@ross has no single user install' 92 'RAN'
+Test-Launch 'only a project-scope entry (unsupported scope)' $pf 'LAUNCH ERROR: a project install of HandsUp is not supported; install it for your user only' 95 'RAN'
+$pf = New-Profile 'userproj'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' }, @{ scope = 'project'; installPath = $b; version = '0.2.3' })
+Test-Launch 'a user AND a project entry (the project copy would run the user copy: refused)' $pf 'LAUNCH ERROR: a project install of HandsUp is not supported' 95 'RAN'
+$pf = New-Profile 'localscope'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' }, @{ scope = 'local'; installPath = $b; version = '0.2.3' })
+Test-Launch 'a user AND a local-scope entry: refused too' $pf 'LAUNCH ERROR: a project install of HandsUp is not supported' 95 'RAN'
 $pf = New-Profile 'twouser'
 $b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0); $b2 = New-Install $pf '0.2.4' (& $ran '0.2.4' 0)
 Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' }, @{ scope = 'user'; installPath = $b2; version = '0.2.4' })

@@ -82,6 +82,15 @@ $readOnly = @('get-content', 'gc', 'cat', 'type', 'get-childitem', 'gci', 'ls', 
     'sort-object', 'measure-object', 'measure', 'format-table', 'ft', 'format-list', 'fl', 'out-string',
     'write-output', 'echo', 'write-host', 'get-date', 'get-location', 'pwd', 'resolve-path', 'split-path', 'join-path',
     'convertfrom-json', 'convertto-json', 'wc', 'cd', 'set-location', 'get-process')
+function Test-OwnInstall {
+    # The launcher runs the USER-scope install recorded in installed_plugins.json. The exemption is only true when the
+    # plugin running THIS hook (CLAUDE_PLUGIN_ROOT, else the folder above this script) is that same install: from any
+    # other copy (a project install, an older folder) the launcher would run a script this hook has not vouched for.
+    $root = if ($env:CLAUDE_PLUGIN_ROOT) { $env:CLAUDE_PLUGIN_ROOT } else { Split-Path -Parent $PSScriptRoot }
+    $inst = Get-HandsUpUserInstall
+    if (-not $inst) { return $false }
+    try { return ([IO.Path]::GetFullPath($root).TrimEnd([char]92) -ieq $inst) } catch { return $false }
+}
 function Test-ReadOnly([string]$cmd) {
     # True only when every segment starts with a read-only command and no output
     # goes to a file. Subexpressions and script blocks hide what runs: not read-only.
@@ -98,7 +107,7 @@ function Test-ReadOnly([string]$cmd) {
     # Anything else (an extra argument, another script name, a chained command) is not
     # an exception and goes through the normal rules below.
     foreach ($n in @('library-map', 'changed-files', 'xlsx-lookup')) {
-        if ($cmd.Trim() -ceq (Get-HandsUpLauncher $n)) { return $true }
+        if ($cmd.Trim() -ceq (Get-HandsUpLauncher $n) -and (Test-OwnInstall)) { return $true }
     }
     if ($c -match '[<>(){}`]') { return $false }
     # A single & also separates commands in Bash (ls & rm x), so it splits too.

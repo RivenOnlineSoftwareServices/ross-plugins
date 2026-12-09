@@ -449,10 +449,38 @@ function Launcher([string]$name) { Get-HandsUpLauncher $name }
 # hold it to what it must do, so the hook is not exempting an arbitrary blob.
 $decoded = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String(((Launcher 'library-map') -split ' ')[-1]))
 Check 'the launcher reads the active install record and refuses an install outside the plugin cache' ($decoded -match 'installed_plugins.json' -and $decoded -match 'handsup@ross' -and $decoded -match 'outside the plugin cache' -and $decoded -notmatch 'Get-ChildItem' -and $decoded -notmatch 'LastWriteTime')
+# Item 2 of round 4: the exemption holds only when THIS hook's plugin root is the user-scope install the launcher runs.
+$ownRoot = (Resolve-Path -LiteralPath (Join-Path $Scripts '..')).Path
+function Set-Record($entries) {
+    $dir = Join-Path $Root '.claude\plugins'; [void][IO.Directory]::CreateDirectory($dir)
+    $plugins = @{}; if ($null -ne $entries) { $plugins['handsup@ross'] = @($entries) }
+    [IO.File]::WriteAllText((Join-Path $dir 'installed_plugins.json'), (@{ version = 2; plugins = $plugins } | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))
+}
+$savedPluginRoot = $env:CLAUDE_PLUGIN_ROOT; $env:CLAUDE_PLUGIN_ROOT = $null
+Set-Record @(@{ scope = 'user'; installPath = $ownRoot })
 foreach ($n in @('library-map', 'changed-files', 'xlsx-lookup')) {
     Check "the fixed $n launcher is read-only (does not block)" (-not (Stop-Run @($prompt1, (ShellCall (Launcher $n))) @{}).Trim())
 }
 $fixedLm = Launcher 'library-map'
+$lmCall = ShellCall (Launcher 'library-map')
+function Exempt($calls) { return (-not (Stop-Run $calls @{}).Trim()) }
+Check 'hook running from the recorded user install: the launcher is exempt' (Exempt @($prompt1, $lmCall))
+$env:CLAUDE_PLUGIN_ROOT = $ownRoot.Replace([string][char]92, '/')
+Check 'CLAUDE_PLUGIN_ROOT naming the same install (forward slashes): still exempt' (Exempt @($prompt1, $lmCall))
+$env:CLAUDE_PLUGIN_ROOT = (Join-Path $Root 'some-other-install')
+Check 'hook running from a DIFFERENT root than the recorded user install: the launcher counts as work (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+$env:CLAUDE_PLUGIN_ROOT = $null
+Set-Record @(@{ scope = 'user'; installPath = (Join-Path $Root 'some-other-install') })
+Check 'recorded user install is another folder than the hook''s root: the launcher counts as work (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Set-Record @(@{ scope = 'user'; installPath = $ownRoot }, @{ scope = 'project'; installPath = $ownRoot })
+Check 'user AND project entries (unsupported): no exemption (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Set-Record @(@{ scope = 'project'; installPath = $ownRoot })
+Check 'project-only entry (unsupported): no exemption (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Set-Record $null
+Check 'no handsup@ross entry: no exemption (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Remove-Item -LiteralPath (Join-Path $Root '.claude\plugins\installed_plugins.json') -Force
+Check 'no installed_plugins.json: no exemption (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Set-Record @(@{ scope = 'user'; installPath = $ownRoot })
 foreach ($evil in @(
         ($fixedLm + ' extra'),
         ($fixedLm + '; touch x'),
