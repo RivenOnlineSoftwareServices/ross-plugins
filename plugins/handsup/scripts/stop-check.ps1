@@ -33,7 +33,9 @@
 #     itself repeats at the next turn that does any work (Codex PR #9 round 1, P1 #2).
 # The two exempt files (below) count only when named by their own paths on a plain local disk
 # with no link: a junction, symlink, subst drive or HARD link (more than one name) makes the edit
-# count as work (Codex PR #9 round 1, P1 #1).
+# count as work (Codex PR #9 round 1, P1 #1). Named residual: the disk is looked at when the hook
+# runs, not at each edit, so a link made, used and removed again within one turn is not seen
+# (Codex PR #9 round 2, P1, accepted: recording each edit needs state, which this design removed).
 # It always exits 0 and is silent outside HandsUp work. Reads the transcript only for Claude's
 # own tool calls (names, file paths, shell commands).
 

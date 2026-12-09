@@ -275,9 +275,25 @@ function Test-PlainPathOnce([string]$file) {
     $map = Get-SubstMap
     if ($null -eq $map -or $map.ContainsKey($letter)) { return $false }
     if ([IO.File]::Exists($file)) {
+        # fsutil runs with a bounded wait (Codex PR #9 round 2, P2): if it has not answered in 2 seconds it is
+        # stopped and the path is not plain, so a stalled check costs at most 2 s of Claude Code's 15.
+        # Test seam: HANDSUP_TEST_LINK_STALL runs the fixed system ping (about 9 s) in its place.
         try {
-            $names = @(& (Join-Path $env:SystemRoot 'System32\fsutil.exe') hardlink list $file 2>$null | Where-Object { "$_".Trim() })
-            if ($LASTEXITCODE -ne 0 -or $names.Count -ne 1) { return $false }
+            $psi = New-Object Diagnostics.ProcessStartInfo
+            if ($env:HANDSUP_TEST_LINK_STALL) {
+                $psi.FileName = Join-Path $env:SystemRoot 'System32\PING.EXE'; $psi.Arguments = '-n 10 127.0.0.1'
+            } else {
+                $psi.FileName = Join-Path $env:SystemRoot 'System32\fsutil.exe'; $psi.Arguments = 'hardlink list "' + $file + '"'
+            }
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true; $psi.RedirectStandardInput = $true
+            $proc = [Diagnostics.Process]::Start($psi)
+            $proc.StandardInput.Close()   # nothing to answer a prompt with
+            $outTask = $proc.StandardOutput.ReadToEndAsync(); $null = $proc.StandardError.ReadToEndAsync()
+            if (-not $proc.WaitForExit(2000)) { try { $proc.Kill() } catch { }; return $false }
+            $proc.WaitForExit()
+            $names = @($outTask.Result -split "`r?`n" | Where-Object { $_.Trim() })
+            if ($proc.ExitCode -ne 0 -or $names.Count -ne 1) { return $false }
         } catch { return $false }
     }
     $d = $file.TrimEnd('\')

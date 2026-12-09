@@ -522,6 +522,7 @@ $plainPrompt = '{"type":"user","message":{"role":"user","content":"new request"}
 Check 'fixture: a plain prompt after the work starts a new turn (per-turn mode: passes)' (-not (Turn-Lines ($two + $plainPrompt) 'n0.jsonl').Trim())
 foreach ($np in @(
         @('a compaction summary', '{"type":"user","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"This session is being continued"}}'),
+        @('a compaction summary flagged only as one', '{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"This session is being continued"}}'),
         @('a record shown only in the transcript', '{"type":"user","isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"note"}}'),
         @('a subagent (sidechain) prompt', '{"type":"user","isSidechain":true,"message":{"role":"user","content":"subagent task"}}'),
         @('a user record with empty content', '{"type":"user","message":{"role":"user","content":""}}'),
@@ -680,6 +681,12 @@ try {
     Check 'log.md with a second (hard link) name in the library: written last, it is not logging (blocks)' ((Stop-Run @($prompt1, $letter, (PathCall $lp 'H2'), (OkFor 'H2')) @{}) -match 'you changed files')
 } finally { Remove-Item -LiteralPath $lp2 -Force }
 Check 'fixture: log.md has one name again, and written last it covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall $lp 'H3'), (OkFor 'H3')) @{}).Trim())
+# Codex PR #9 round 2, P2: the link check has a bounded wait. A check that stalls (the seam runs a 9-second ping in
+# its place) is stopped after 2 s and the path is not plain: one nudge, well inside Claude Code's 15 seconds.
+$env:HANDSUP_TEST_LINK_STALL = '1'
+$sw = [Diagnostics.Stopwatch]::StartNew(); $oh = Stop-Run @($prompt1, $letter, (PathCall $lp 'H4'), (OkFor 'H4')) @{}; $secs = $sw.Elapsed.TotalSeconds
+Remove-Item Env:HANDSUP_TEST_LINK_STALL
+Check ("a link check that stalls is stopped: log.md is not taken as logging, one nudge in {0:N1} s (under 6)" -f $secs) ($oh -match 'you changed files' -and $secs -lt 6)
 Write-Cfg @{} $lib
 # P2: any line that is not JSON, the last included, makes the transcript unreadable: one nudge.
 $cut = '{"type":"assistant","mess'
