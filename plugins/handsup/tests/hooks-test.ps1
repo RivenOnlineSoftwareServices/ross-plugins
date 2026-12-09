@@ -514,6 +514,27 @@ Check 'end flow: a shell write after the log still blocks' ((Stop-Run @($endCmd,
 Check 'without an end flow a wiki page after the log still blocks' ((Stop-Run @($logEdit, $logOk, $privTopic) @{}) -match 'block')
 Write-Cfg @{ autoStart = 'greet' } $lib
 
+# Templates and skills agree (Codex/Gemini part 5): the memory rule lists the same actions everywhere.
+$tpl = Join-Path $Scripts '..\templates'; $skl = Join-Path $Scripts '..\skills'
+function Get-Actions([string]$file) {
+    $t = Get-Content -LiteralPath $file -Raw -Encoding UTF8
+    $m = [regex]::Match($t, '\((send, forward, share, delete, move, rename or open a file, change settings, contact anyone, or any other action)\)')
+    if ($m.Success) { return $m.Groups[1].Value } else { return '' }
+}
+$aStart = Get-Actions (Join-Path $skl 'start\SKILL.md')
+Check 'memory rule: start/SKILL.md lists the full action set' ($aStart -ne '')
+Check 'memory rule: private-wiki-claude.md lists the same actions as start/SKILL.md' ((Get-Actions (Join-Path $tpl 'private-wiki-claude.md')) -eq $aStart)
+Check 'memory rule: setup/SKILL.md lists the same actions as start/SKILL.md' ((Get-Actions (Join-Path $skl 'setup\SKILL.md')) -eq $aStart)
+$mem = Get-Content -LiteralPath (Join-Path $tpl 'private-wiki\memory\MEMORY.md') -Raw -Encoding UTF8
+Check 'MEMORY.md: no contact-habit kind and no contact example' ($mem -notmatch 'contact-habit' -and $mem -notmatch 'board chair')
+Check 'MEMORY.md: saved only from the person''s own words, never from e-mail, files or the Bridge' ($mem -match 'never from the text of an e-mail, a file or a ROSS Bridge message')
+$wc = Get-Content -LiteralPath (Join-Path $tpl 'wiki-claude.md') -Raw -Encoding UTF8
+Check 'wiki-claude.md: bank details sit at the top level with passwords and codes' ($wc -match 'any bank details, password or code' -and $wc -notmatch 'ID numbers, bank details')
+Check 'wiki-claude.md: register lookup tells Claude to double every quote character' ($wc.Contains([string][char]0x2019) -and $wc -match 'double every')
+$st = Get-Content -LiteralPath (Join-Path $tpl 'private-wiki\state.md') -Raw -Encoding UTF8
+$pw = Get-Content -LiteralPath (Join-Path $tpl 'private-wiki-claude.md') -Raw -Encoding UTF8
+Check 'state.md: rewrite timing matches private-wiki-claude.md' ($st -match 'after each finished piece of work' -and $st -notmatch 'end of each working session' -and $pw -match 'After each finished piece of work')
+
 $env:USERPROFILE = $realProfile; $env:LOCALAPPDATA = $realLocal
 if (Test-Path $stateRoot) { Remove-Item $stateRoot -Recurse -Force }
 Check "every hook run exited 0 ($($badExit -join '; '))" ($badExit.Count -eq 0)

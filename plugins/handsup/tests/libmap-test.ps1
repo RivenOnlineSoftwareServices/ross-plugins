@@ -1,38 +1,38 @@
-# libmap-test.ps1 - tests the library-map scan exactly as it is written in
-# skills/setup/SKILL.md. The scan's PowerShell block is extracted from the
-# skill, so the test always runs the shipped text, never a copy.
+# libmap-test.ps1 - tests scripts/library-map.ps1 (the library-map scan that
+# /handsup:setup runs). The library path is never on the command line: the script
+# gets only the workspace's short name and reads the path from the workspace.
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -File libmap-test.ps1 -Root <empty scratch folder>
 param([Parameter(Mandatory = $true)][string]$Root)
 $ErrorActionPreference = 'Stop'
 $fail = 0
 function Check($name, $cond) { if ($cond) { "PASS $name" } else { "FAIL $name"; $script:fail++ } }
 
-# Extract the scan block: from the "$lib = '<library>'" line to the closing fence.
-$skill = Join-Path $PSScriptRoot '..\skills\setup\SKILL.md'
-$lines = Get-Content -LiteralPath $skill -Encoding UTF8
-$start = ($lines | Select-String -SimpleMatch "`$lib = '<library>'" | Select-Object -First 1).LineNumber
-if (-not $start) { 'FAIL could not find the scan block in SKILL.md'; exit 1 }
-$block = New-Object System.Collections.Generic.List[string]
-for ($i = $start - 1; $i -lt $lines.Count; $i++) {
-    if ($lines[$i].Trim() -eq '```') { break }
-    $block.Add($lines[$i])
-}
-$block[0] = '$lib = $env:HU_LIB'
-$scan = Join-Path $Root 'scan.ps1'
+$scan = Join-Path $PSScriptRoot '..\scripts\library-map.ps1'
+if (-not (Test-Path -LiteralPath $scan)) { 'FAIL could not find scripts\library-map.ps1'; exit 1 }
 
 # cmd's rmdir removes a junction without going into it (Windows PowerShell
 # 5.1's Remove-Item -Recurse follows junctions, so a rerun could fail or
 # delete what a junction points to).
 if (Test-Path -LiteralPath $Root) { cmd /c rmdir /s /q "`"$Root`"" | Out-Null }
 New-Item -ItemType Directory -Force $Root | Out-Null
-$block | Set-Content -LiteralPath $scan -Encoding UTF8
-function Scan([string]$lib) {
-    $env:HU_LIB = $lib
+$realProfile = $env:USERPROFILE
+$wsDir = Join-Path $Root 'HandsUp\ws'
+New-Item -ItemType Directory -Force $wsDir | Out-Null
+function Scan([string]$lib, [switch]$FromJson) {
+    # The hook-style hand-over: the path goes into the workspace as a file (as setup
+    # writes it with the Write tool), never onto the command line.
+    $env:USERPROFILE = $Root
+    if ($FromJson) {
+        @{ library = $lib } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $wsDir 'handsup.json') -Encoding UTF8
+    } else {
+        [IO.File]::WriteAllText((Join-Path $wsDir 'library-path.txt'), $lib + "`r`n", (New-Object Text.UTF8Encoding $false))
+    }
     # Local to this function: with 'Stop', 5.1 turns the scan's stderr into a
     # terminating error instead of capturing it as text for the checks.
     $ErrorActionPreference = 'Continue'
-    $o = (powershell -NoProfile -ExecutionPolicy Bypass -File $scan 2>&1 | Out-String)
+    $o = (powershell -NoProfile -ExecutionPolicy Bypass -File $scan -Name ws 2>&1 | Out-String)
     $script:lastExit = $LASTEXITCODE
+    $env:USERPROFILE = $realProfile
     return $o
 }
 
@@ -73,6 +73,56 @@ $o = Scan (Join-Path $Root 'realparent\Scheme')
 Check 'same library through its real path is scanned' ($script:lastExit -eq 0 -and $o -notmatch 'LINK ROOT' -and $o -match '(?m)^A\s+0')
 $o = Scan (Join-Path $lib 'Old Archive')
 Check 'archive root refused' ($o -match 'ARCHIVE ROOT' -and $o -notmatch '(?m)^x\s')
+
+# Curly quotes and injection-shaped names (Windows PowerShell 5.1 treats U+2018 to
+# U+201B as single quotes): they are plain data now, never part of any command text.
+$q = [string][char]0x2019
+$curly = Join-Path $Root ("St Mary" + $q + "s")
+New-Item -ItemType Directory -Force (Join-Path $curly 'Z') | Out-Null
+$o = Scan $curly
+Check "a library named with a curly quote is scanned" ($o -match '(?m)^Z\s' -and $script:lastExit -eq 0 -and $o -notmatch 'ParserError|missing the terminator')
+$inj = Join-Path $Root ("Scheme" + $q + "; Write-Output INJECTED; #")
+New-Item -ItemType Directory -Force (Join-Path $inj 'Z') | Out-Null
+$o = Scan $inj
+Check 'an injection-shaped library name runs nothing' ($o -match '(?m)^Z\s' -and $o -notmatch '(?m)^INJECTED')
+$injSub = Join-Path $lib ("B" + $q + "; Write-Output INJECTED; #")
+New-Item -ItemType Directory -Force $injSub | Out-Null
+$o = Scan $lib
+Check 'an injection-shaped folder name is only listed, between the markers' ($o -notmatch '(?m)^INJECTED' -and $o -match '(?s)BEGIN FOLDER NAMES.*INJECTED.*END FOLDER NAMES')
+Remove-Item -LiteralPath $injSub -Force
+# The path comes from handsup.json when no hand-over file exists, and the hand-over file is consumed.
+$o = Scan $lib -FromJson
+Check 'library path read from handsup.json' ($o -match '(?m)^A\s')
+$o = Scan $lib
+Check 'the hand-over file is removed once read' (-not (Test-Path -LiteralPath (Join-Path $wsDir 'library-path.txt')))
+$env:USERPROFILE = $Root
+$o = (powershell -NoProfile -ExecutionPolicy Bypass -File $scan -Name "bad name'; calc" 2>&1 | Out-String)
+$env:USERPROFILE = $realProfile
+Check 'a bad short name is refused' ($o -match 'BAD NAME')
+
+# changed-files.ps1: the library comes from handsup.json, never from the command line.
+$cf = Join-Path $PSScriptRoot '..\scripts\changed-files.ps1'
+$cfLib = Join-Path $Root ("Oak" + $q + "; Write-Output INJECTED; #")
+New-Item -ItemType Directory -Force $cfLib | Out-Null
+Set-Content (Join-Path $cfLib 'new file.txt') 'x'
+Set-Content (Join-Path $cfLib 'old file.txt') 'x'
+(Get-Item (Join-Path $cfLib 'old file.txt')).LastWriteTime = (Get-Date).AddDays(-40)
+Set-Content (Join-Path $cfLib '~$temp.docx') 'x'
+@{ library = $cfLib } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $wsDir 'handsup.json') -Encoding UTF8
+function Run-Changed([string]$name, $days) {
+    $env:USERPROFILE = $Root
+    $ErrorActionPreference = 'Continue'
+    $o = (powershell -NoProfile -ExecutionPolicy Bypass -File $cf -Name $name -Days $days 2>&1 | Out-String)
+    $env:USERPROFILE = $realProfile
+    return $o
+}
+$o = Run-Changed 'ws' 7
+Check 'changed files: a curly-quote, injection-shaped library lists its recent file between markers' ($o -match '(?s)BEGIN FILE NAMES.*new file\.txt.*END FILE NAMES' -and $o -notmatch '(?m)^INJECTED')
+Check 'changed files: old files and temp files are left out' ($o -notmatch 'old file' -and $o -notmatch '~\$temp')
+$o = Run-Changed 'ws' 0
+Check 'changed files: Days outside 1-30 is refused' ($o -notmatch 'BEGIN FILE NAMES')
+$o = Run-Changed "bad name'; calc" 7
+Check 'changed files: a bad short name is refused' ($o -match 'BAD NAME')
 
 "FAILURES: $fail"
 exit $fail
