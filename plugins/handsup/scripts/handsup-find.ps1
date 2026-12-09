@@ -47,9 +47,43 @@ function Get-HandsUpSetting($cfg, [string]$name, $default) {
     return $default
 }
 
-function Find-HandsUpWorkspace([string]$cwd) {
+function Test-LibraryOverlap([string]$wsPath, [string]$library) {
+    # True when the scheme library equals the workspace or contains it. That is a
+    # misconfiguration: every edit in the library counts as work, so the workspace
+    # log.md could never count as logging. Text comparison only, no disk access.
+    $wk = Get-NormalPath $wsPath; $lk = Get-NormalPath $library
+    if (-not $wk -or -not $lk) { return $false }
+    return ($lk -eq $wk -or $wk.StartsWith($lk + '\'))
+}
+
+function Get-Section([string]$file, [string]$heading, [int]$max) {
+    # The lines under the first heading line that starts with $heading (after any
+    # # or ** marks), up to the next heading (a line starting with # or **), blank
+    # lines skipped, at most $max. Returns @{ Ok; Found; Lines }. Ok is $false when
+    # the file cannot be read, so a failed read is never reported as "none listed".
+    $r = @{ Ok = $true; Found = $false; Lines = @() }
+    $all = $null
+    try { $all = [IO.File]::ReadAllLines($file, (New-Object Text.UTF8Encoding $false)) } catch { $r.Ok = $false; return $r }
+    $res = New-Object System.Collections.Generic.List[string]
+    foreach ($l in $all) {
+        if (-not $r.Found) {
+            if ($l.TrimStart('#', '*', ' ', "`t").StartsWith($heading, [StringComparison]::OrdinalIgnoreCase)) { $r.Found = $true }
+            continue
+        }
+        if ($l -match '^\s*(#|\*\*)') { break }
+        if ($l.Trim()) { $res.Add($l); if ($res.Count -ge $max) { break } }
+    }
+    $r.Lines = $res.ToArray()
+    return $r
+}
+
+function Find-HandsUpMatches([string]$cwd) {
+    # Every workspace this folder belongs to (an array, possibly empty). A chat in
+    # a workspace itself is always exactly that workspace. A chat in a library (or
+    # the folder above libraries) can match several workspaces: the caller must
+    # not pick one silently.
     $c = Get-NormalPath $cwd
-    if (-not $c) { return $null }
+    if (-not $c) { return @() }
 
     # 1. The chat runs in the workspace itself. Only a folder directly inside
     # %USERPROFILE%\HandsUp counts: a handsup.json anywhere else (a shared
@@ -58,11 +92,15 @@ function Find-HandsUpWorkspace([string]$cwd) {
     $own = Join-Path $cwd 'handsup.json'
     if ((Get-NormalPath (Split-Path -Parent $c)) -eq (Get-NormalPath $root) -and (Test-Path -LiteralPath $own)) {
         $j = Read-HandsUpJson $own
-        if ($j) { return [pscustomobject]@{ Path = $cwd.TrimEnd('\'); Config = $j; InWorkspace = $true } }
+        if ($j) {
+            $wp = $cwd.TrimEnd('\')
+            return @([pscustomobject]@{ Path = $wp; Config = $j; InWorkspace = $true; Misconfigured = (Test-LibraryOverlap $wp ([string]$j.library)) })
+        }
     }
 
     # 2. The chat runs in (or under) a scheme library that a workspace names.
-    if (-not (Test-Path -LiteralPath $root)) { return $null }
+    if (-not (Test-Path -LiteralPath $root)) { return @() }
+    $found = @()
     foreach ($d in Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue) {
         # Each workspace on its own: a broken one (bad JSON, a library value that
         # is not a usable path) is skipped and the next one is still checked.
@@ -79,9 +117,17 @@ function Find-HandsUpWorkspace([string]$cwd) {
             $parent = Get-NormalPath ([IO.Path]::GetDirectoryName($j.library.TrimEnd('\', '/')))
             $isParent = ($parent -and $c -eq $parent -and $c -ne (Get-NormalPath $env:USERPROFILE))
             if ($c -eq $lib -or $c.StartsWith($lib + '\') -or $isParent) {
-                return [pscustomobject]@{ Path = $d.FullName; Config = $j; InWorkspace = $false }
+                $found += [pscustomobject]@{ Path = $d.FullName; Config = $j; InWorkspace = $false; Misconfigured = (Test-LibraryOverlap $d.FullName $j.library) }
             }
         } catch { continue }
     }
+    return $found
+}
+
+function Find-HandsUpWorkspace([string]$cwd) {
+    # The one workspace for this folder, or $null when there is none OR when more
+    # than one matches (never silently choose: use Find-HandsUpMatches to tell).
+    $m = @(Find-HandsUpMatches $cwd)
+    if ($m.Count -eq 1) { return $m[0] }
     return $null
 }

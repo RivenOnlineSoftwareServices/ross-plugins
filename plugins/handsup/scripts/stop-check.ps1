@@ -28,6 +28,8 @@ if (-not $tp -or -not (Test-Path -LiteralPath $tp)) { exit 0 }
 $wsKey = Get-NormalPath $ws.Path
 $libKey = Get-NormalPath ([string]$ws.Config.library)
 $logKey = Get-NormalPath (Join-Path $ws.Path 'log.md')
+# Only the workspace's own tasks.md is exempt (a nested tasks.md is a real file).
+$tasksKey = Get-NormalPath (Join-Path $ws.Path 'tasks.md')
 # The private wiki: only the bookkeeping files the logging step itself writes
 # (log.md, state.md, index.md, tasks.md directly in it, and anything under its
 # memory folder) are exempt from counting as work. Any other edit there (a real
@@ -86,6 +88,11 @@ function Test-ReadOnly([string]$cmd) {
 # on long chats.
 $k = 0; $lastLog = -1; $lastWork = -1
 $pendingLog = @{}
+$unreadable = $false
+# Opening or reading the transcript can fail even after Test-Path succeeded (a
+# lock, an access change, the file removed). That is not proof that no work
+# happened, so it is treated as work (one nudge) and never as an error exit.
+try {
 foreach ($line in [IO.File]::ReadLines($tp)) {
     if ($line.IndexOf('"tool_use"') -lt 0) {
         # A line with only tool results is parsed only when it may answer a
@@ -119,7 +126,7 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
             if ($libKey -and ($p -eq $libKey -or $p.StartsWith($libKey + '\'))) { $lastWork = $k }
             elseif ($p -eq $logKey) { if ($c.id) { $pendingLog[[string]$c.id] = $k } }
             elseif (Test-WikiBookkeeping $p) { continue }
-            elseif (($p.StartsWith($wsKey + '\') -and -not $p.EndsWith('\tasks.md')) -or ($libKey -and $p.StartsWith($libKey + '\')) -or ($wikiKey -and $p.StartsWith($wikiKey + '\'))) { $lastWork = $k }
+            elseif (($p.StartsWith($wsKey + '\') -and $p -ne $tasksKey) -or ($libKey -and $p.StartsWith($libKey + '\')) -or ($wikiKey -and $p.StartsWith($wikiKey + '\'))) { $lastWork = $k }
         } elseif ($shellTools -contains $tool) {
             # This is a HandsUp chat: any shell command that is not plainly
             # read-only counts as work (see Test-ReadOnly).
@@ -128,6 +135,18 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
             $lastWork = $k
         }
     }
+}
+} catch { $unreadable = $true; $k++; $lastWork = $k }
+
+if ($ws.Misconfigured) {
+    # The library equals or contains the workspace, so the workspace log.md is
+    # library work and can never count as logging: asking for a log entry would
+    # loop. Say what is wrong instead (once: stop_hook_active ends it).
+    if ($lastWork -ge 0) {
+        $reason = "HandsUp: this workspace's handsup.json has a library folder that equals or contains the workspace folder, so your work cannot be logged automatically. Do not edit log.md for this. Tell the person in one plain line to fix library in handsup.json (it must be the shared SharePoint folder, separate from the workspace; /handsup:setup fixes it), then finish your reply."
+        @{ decision = 'block'; reason = $reason } | ConvertTo-Json -Compress | Write-Output
+    }
+    exit 0
 }
 
 if ($lastWork -gt $lastLog) {
