@@ -471,6 +471,9 @@ Check 'a forward-slash hook cwd: a relative log.md written last covers the work'
 # Gemini PR #7 item 4: an assistant tool call whose input holds "type":"user" is still a call (work), not a prompt.
 $odd = @{ type = 'tool_use'; id = 'R9'; name = 'Write'; input = @{ type = 'user'; file_path = (Join-Path $ws 'letters\d.docx') } }
 Check 'a tool call whose input holds "type":"user" is still work (blocks)' ((Stop-Run @($prompt1, $odd) @{}) -match 'block')
+# Codex PR #7 round 2, P3: a blank result above means "passed", never "the hook failed": Run-Hook merges stderr into
+# the output and records every nonzero exit, so say here, next to the 0.3.1 cases, that none has failed so far.
+Check "every hook run up to the 0.3.1 cases exited 0 ($($badExit -join '; '))" ($badExit.Count -eq 0)
 Check "tasks.md reached through '..' alone is bookkeeping" (-not (Stop-Run @($prompt1, (PathCall (Join-Path $ws 'letters\..\tasks.md') 'R5')) @{}).Trim())
 # 0.3.1 (finder item 5): following the CLAUDE.md order (wiki and tasks.md first, log.md last) is never blocked.
 Check 'CLAUDE.md order: letter, wiki page, tasks.md, then log.md last: passes' (-not (Stop-Run @($prompt1, $letter, (WikiCall 'projects\plan.md' 'O1'), (PathCall (Join-Path $ws 'tasks.md') 'O2'), (PathCall (Join-Path $ws 'log.md') 'O3'), (OkFor 'O3')) @{}).Trim())
