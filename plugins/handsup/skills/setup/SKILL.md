@@ -73,7 +73,7 @@ Folder: `%USERPROFILE%\HandsUp\<short name>\`; the short name must be 1 to 20 le
        if ($d.LinkType) { $links++; $rows.Add([pscustomobject]@{ Folder = $rel; Files = ''; Types = 'link to another place, not followed'; Newest = '' }); continue }
        if ($f.Depth -lt $maxDepth) { $queue.Enqueue([pscustomobject]@{ Path = $d.FullName; Rel = $rel; Depth = $f.Depth + 1 }) } else { $deeper++ }
      }
-     $types = ($files | Group-Object { if (-not $_.Extension) { 'no extension' } elseif ($_.Name.Length -gt $_.Extension.Length -and $_.Extension -match '^\.[A-Za-z0-9]{1,5}$') { $_.Extension.Substring(1).ToLowerInvariant() } else { 'other' } } | Sort-Object Count -Descending | Select-Object -First 3 | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', '
+     $types = ($files | Group-Object { if (-not $_.Extension) { 'no extension' } elseif ($_.Name.Length -gt $_.Extension.Length -and @('pdf','doc','docx','dotx','rtf','odt','txt','md','xls','xlsx','xlsm','csv','ods','ppt','pptx','odp','one','vsdx','pub','msg','eml','ics','vcf','jpg','jpeg','png','gif','bmp','tif','tiff','heic','svg','mp3','m4a','wav','mp4','mov','avi','wmv','zip','7z','rar','dwg','json','xml','html','htm') -contains $_.Extension.Substring(1).ToLowerInvariant()) { $_.Extension.Substring(1).ToLowerInvariant() } else { 'other' } } | Sort-Object Count -Descending | Select-Object -First 3 | ForEach-Object { "$($_.Name) $($_.Count)" }) -join ', '
      $newest = ''
      if ($files.Count -gt 0 -and $f.Depth -gt 0) { $newest = ($files | Sort-Object LastWriteTime -Descending | Select-Object -First 1).LastWriteTime.ToString('yyyy-MM-dd') }
      $rows.Add([pscustomobject]@{ Folder = $f.Rel; Files = $files.Count; Types = $types; Newest = $newest })

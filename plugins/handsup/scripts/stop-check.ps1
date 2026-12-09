@@ -28,9 +28,21 @@ if (-not $tp -or -not (Test-Path -LiteralPath $tp)) { exit 0 }
 $wsKey = Get-NormalPath $ws.Path
 $libKey = Get-NormalPath ([string]$ws.Config.library)
 $logKey = Get-NormalPath (Join-Path $ws.Path 'log.md')
-# The private wiki (state.md, its log.md, memories) is where the nudge sends
-# Claude after logging: editing it is bookkeeping, not new work.
+# The private wiki: only the bookkeeping files the logging step itself writes
+# (log.md, state.md, index.md, tasks.md directly in it, and anything under its
+# memory folder) are exempt from counting as work. Any other edit there (a real
+# page such as projects\plan.md) is work. If the wiki path equals, contains or
+# sits inside the library path, nothing is exempt: every edit counts.
 $wikiKey = Get-NormalPath $(if ($ws.Config.privateWiki) { [string]$ws.Config.privateWiki } else { Join-Path $ws.Path 'Wiki' })
+$wikiExempt = [bool]$wikiKey
+if ($wikiKey -and $libKey -and ($wikiKey -eq $libKey -or $wikiKey.StartsWith($libKey + '\') -or $libKey.StartsWith($wikiKey + '\'))) { $wikiExempt = $false }
+$wikiBook = @('log.md', 'state.md', 'index.md', 'tasks.md')
+function Test-WikiBookkeeping([string]$p) {
+    # True for a bookkeeping file of the private wiki (see above); false for everything else.
+    if (-not $wikiExempt -or -not $p.StartsWith($wikiKey + '\')) { return $false }
+    $rel = $p.Substring($wikiKey.Length + 1)
+    return ($wikiBook -contains $rel) -or $rel.StartsWith('memory\')
+}
 $editTools = @('Write', 'Edit', 'MultiEdit', 'NotebookEdit')
 $shellTools = @('Bash', 'PowerShell')
 # What a shell command does cannot be read reliably from its text, so the rule
@@ -102,8 +114,8 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
             $p = Get-NormalPath $(if ($c.input.file_path) { [string]$c.input.file_path } else { [string]$c.input.notebook_path })
             if (-not $p) { continue }
             if ($p -eq $logKey) { if ($c.id) { $pendingLog[[string]$c.id] = $k } }
-            elseif ($wikiKey -and ($p -eq $wikiKey -or $p.StartsWith($wikiKey + '\'))) { continue }
-            elseif (($p.StartsWith($wsKey + '\') -and -not $p.EndsWith('\tasks.md')) -or ($libKey -and $p.StartsWith($libKey + '\'))) { $lastWork = $k }
+            elseif (Test-WikiBookkeeping $p) { continue }
+            elseif (($p.StartsWith($wsKey + '\') -and -not $p.EndsWith('\tasks.md')) -or ($libKey -and $p.StartsWith($libKey + '\')) -or ($wikiKey -and $p.StartsWith($wikiKey + '\'))) { $lastWork = $k }
         } elseif ($shellTools -contains $tool) {
             # This is a HandsUp chat: any shell command that is not plainly
             # read-only counts as work (see Test-ReadOnly).
