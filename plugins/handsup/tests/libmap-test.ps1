@@ -493,20 +493,20 @@ Test-Launch 'a script exiting 2 returns 2' $pf 'RAN 0.2.3' 2
 # Launch failures: each prints LAUNCH ERROR, exits nonzero (never 0, never a script's own 0/1/2) and runs nothing.
 $pf = New-Profile 'norecord'
 [void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
-Test-Launch 'no installed_plugins.json' $pf 'LAUNCH ERROR: ' 91 'RAN'
+Test-Launch 'no installed_plugins.json' $pf 'LAUNCH ERROR: .*installed_plugins\.json' 91 'RAN'
 $pf = New-Profile 'badjson'
 [void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
 [void][IO.Directory]::CreateDirectory((Join-Path $pf '.claude\plugins'))
 [IO.File]::WriteAllText((Join-Path $pf '.claude\plugins\installed_plugins.json'), '{ not json', (New-Object Text.UTF8Encoding $false))
-Test-Launch 'installed_plugins.json is not valid JSON' $pf 'LAUNCH ERROR: ' 91 'RAN'
+Test-Launch 'installed_plugins.json is not valid JSON' $pf 'LAUNCH ERROR: \S.{5,}' 91 'RAN'
 $pf = New-Profile 'noentry'
 [void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
 Set-InstallRecord $pf $null
-Test-Launch 'no handsup@ross entry' $pf 'LAUNCH ERROR: ' 92 'RAN'
+Test-Launch 'no handsup@ross entry' $pf 'LAUNCH ERROR: \S.{5,}' 92 'RAN'
 $pf = New-Profile 'projonly'
 $b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
 Set-InstallRecord $pf @(@{ scope = 'project'; installPath = $b; version = '0.2.3' })
-Test-Launch 'only a project-scope entry (stage 1 finds no user install)' $pf 'LAUNCH ERROR: ' 92 'RAN'
+Test-Launch 'only a project-scope entry (stage 1 finds no user install)' $pf 'LAUNCH ERROR: \S.{5,}' 92 'RAN'
 $pf = New-Profile 'userproj'
 $b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
 Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' }, @{ scope = 'project'; installPath = $b; version = '0.2.3' })
@@ -518,7 +518,7 @@ Test-Launch 'a user AND a local-scope entry: refused too' $pf 'LAUNCH ERROR: a p
 $pf = New-Profile 'twouser'
 $b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0); $b2 = New-Install $pf '0.2.4' (& $ran '0.2.4' 0)
 Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' }, @{ scope = 'user'; installPath = $b2; version = '0.2.4' })
-Test-Launch 'two user entries (ambiguous)' $pf 'LAUNCH ERROR: ' 92 'RAN'
+Test-Launch 'two user entries (ambiguous)' $pf 'LAUNCH ERROR: \S.{5,}' 92 'RAN'
 $pf = New-Profile 'relative'
 [void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
 Set-InstallRecord $pf @(@{ scope = 'user'; installPath = '.claude\plugins\cache\ross\handsup\0.2.3'; version = '0.2.3' })
@@ -626,7 +626,7 @@ foreach ($f in $texts) {
     if ($t -notmatch '-EncodedCommand ') { continue }
     # Name a skill by its folder: every skill file is SKILL.md, so the leaf alone never matched '^setup'.
     $leaf = Split-Path $f -Leaf; if ($leaf -eq 'SKILL.md') { $leaf = (Split-Path (Split-Path $f -Parent) -Leaf) + '/SKILL.md' }
-    if ($t -notmatch 'LAUNCH ERROR' -or $t -notmatch 'REQUEST ERROR' -or $t -notmatch 'nonzero' -or $t -notmatch 'did not run' -or $t -notmatch 'never infer') { $noRule += $leaf; continue }
+    if ($t -notmatch 'LAUNCH ERROR' -or $t -notmatch 'REQUEST ERROR' -or $t -notmatch 'nonzero' -or $t -notmatch 'failed or did not complete' -or $t -notmatch 'never infer') { $noRule += $leaf; continue }
     # One rule sentence per command in start, letter and the wiki template (setup states it once and refers to it).
     $cmds = [regex]::Matches($t, '`powershell [^`]*-EncodedCommand [^`]+`').Count
     $rules = [regex]::Matches($t, 'never infer "no (changes|results)"').Count
