@@ -14,28 +14,41 @@ $ErrorActionPreference = 'SilentlyContinue'
 
 $inp = $null
 try { $inp = (New-Object IO.StreamReader([Console]::OpenStandardInput(), (New-Object Text.UTF8Encoding $false))).ReadToEnd() | ConvertFrom-Json } catch { exit 0 }
-if (-not $inp -or $inp.stop_hook_active) { exit 0 }
+if (-not $inp) { exit 0 }
+$active = [bool]$inp.stop_hook_active
 
 $cwd = if ($inp.cwd) { [string]$inp.cwd } else { (Get-Location).Path }
-$ws = Find-HandsUpWorkspace $cwd
-if (-not $ws) { exit 0 }
+$found = @(Find-HandsUpMatches $cwd)
+if ($found.Count -eq 0) { exit 0 }
+# More than one scheme matches (several workspaces name this library): which one
+# the work belongs to is unknown, so any work gets one nudge to move the chat.
+$ambiguous = ($found.Count -gt 1)
+$ws = if ($ambiguous) { $null } else { $found[0] }
+# A misconfigured workspace (library equals or contains it) is blocked on EVERY
+# stop while work is unlogged, until the config is fixed; every other case gets
+# one nudge (stop_hook_active ends it).
+if ($active -and -not ($ws -and $ws.Misconfigured)) { exit 0 }
 # Setting autoLog (handsup.json "settings", changed with /handsup:settings): false = no check.
-if ((Get-HandsUpSetting $ws.Config 'autoLog' $true) -eq $false) { exit 0 }
+$logOn = $false
+foreach ($f in $found) { if ((Get-HandsUpSetting $f.Config 'autoLog' $true) -ne $false) { $logOn = $true } }
+if (-not $logOn) { exit 0 }
 
+# A missing or unreadable transcript is unknown work, not proof of none: it is
+# handled like a read failure further down (one nudge).
 $tp = [string]$inp.transcript_path
-if (-not $tp -or -not (Test-Path -LiteralPath $tp)) { exit 0 }
+$unreadable = (-not $tp -or -not (Test-Path -LiteralPath $tp))
 
-$wsKey = Get-NormalPath $ws.Path
-$libKey = Get-NormalPath ([string]$ws.Config.library)
-$logKey = Get-NormalPath (Join-Path $ws.Path 'log.md')
+$wsKey = if ($ws) { Get-NormalPath $ws.Path } else { '' }
+$libKey = if ($ws) { Get-NormalPath ([string]$ws.Config.library) } else { '' }
+$logKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'log.md') } else { '' }
 # Only the workspace's own tasks.md is exempt (a nested tasks.md is a real file).
-$tasksKey = Get-NormalPath (Join-Path $ws.Path 'tasks.md')
+$tasksKey = if ($ws) { Get-NormalPath (Join-Path $ws.Path 'tasks.md') } else { '' }
 # The private wiki: only the bookkeeping files the logging step itself writes
 # (log.md, state.md, index.md, tasks.md directly in it, and anything under its
 # memory folder) are exempt from counting as work. Any other edit there (a real
 # page such as projects\plan.md) is work. If the wiki path equals, contains or
 # sits inside the library path, nothing is exempt: every edit counts.
-$wikiKey = Get-NormalPath $(if ($ws.Config.privateWiki) { [string]$ws.Config.privateWiki } else { Join-Path $ws.Path 'Wiki' })
+$wikiKey = if ($ws) { Get-NormalPath $(if ($ws.Config.privateWiki) { [string]$ws.Config.privateWiki } else { Join-Path $ws.Path 'Wiki' }) } else { '' }
 $wikiExempt = [bool]$wikiKey
 if ($wikiKey -and $libKey -and ($wikiKey -eq $libKey -or $wikiKey.StartsWith($libKey + '\') -or $libKey.StartsWith($wikiKey + '\'))) { $wikiExempt = $false }
 $wikiBook = @('log.md', 'state.md', 'index.md', 'tasks.md')
@@ -88,11 +101,11 @@ function Test-ReadOnly([string]$cmd) {
 # on long chats.
 $k = 0; $lastLog = -1; $lastWork = -1
 $pendingLog = @{}
-$unreadable = $false
 # Opening or reading the transcript can fail even after Test-Path succeeded (a
 # lock, an access change, the file removed). That is not proof that no work
 # happened, so it is treated as work (one nudge) and never as an error exit.
 try {
+if (-not $unreadable) {
 foreach ($line in [IO.File]::ReadLines($tp)) {
     if ($line.IndexOf('"tool_use"') -lt 0) {
         # A line with only tool results is parsed only when it may answer a
@@ -116,7 +129,11 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
         if ($c.type -ne 'tool_use') { continue }
         $k++
         $tool = [string]$c.name
-        if ($editTools -contains $tool) {
+        if ($ambiguous) {
+            # No workspace to compare paths with: any edit, any shell command that
+            # is not read-only, or any send is work.
+            if ($editTools -contains $tool -or ($tool -like 'mcp__*' -and $tool -like '*__send') -or ($shellTools -contains $tool -and -not (Test-ReadOnly ([string]$c.input.command)))) { $lastWork = $k }
+        } elseif ($editTools -contains $tool) {
             # NotebookEdit names its file in notebook_path, the others in file_path.
             $p = Get-NormalPath $(if ($c.input.file_path) { [string]$c.input.file_path } else { [string]$c.input.notebook_path })
             if (-not $p) { continue }
@@ -136,12 +153,24 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
         }
     }
 }
-} catch { $unreadable = $true; $k++; $lastWork = $k }
+}
+} catch { $unreadable = $true }
+if ($unreadable) { $k++; $lastWork = $k }
+
+if ($ambiguous) {
+    if ($lastWork -ge 0) {
+        $names = (($found | ForEach-Object { (([string]$_.Config.schemeName) -replace '[\r\n]+', ' ').Trim() } | ForEach-Object { "'$_'" }) -join ', ')
+        $reason = "HandsUp: more than one scheme matches this folder ($names), so your work cannot be logged to the right workspace. Tell the person in one plain line to move this chat to the chosen scheme's own workspace folder (under HandsUp in their user folder) before doing more work, then finish your reply."
+        @{ decision = 'block'; reason = $reason } | ConvertTo-Json -Compress | Write-Output
+    }
+    exit 0
+}
 
 if ($ws.Misconfigured) {
     # The library equals or contains the workspace, so the workspace log.md is
     # library work and can never count as logging: asking for a log entry would
-    # loop. Say what is wrong instead (once: stop_hook_active ends it).
+    # loop. Say what is wrong instead, and repeat it on every stop while work is
+    # unlogged and the overlap remains (this branch ignores stop_hook_active).
     if ($lastWork -ge 0) {
         $reason = "HandsUp: this workspace's handsup.json has a library folder that equals or contains the workspace folder, so your work cannot be logged automatically. Do not edit log.md for this. Tell the person in one plain line to fix library in handsup.json (it must be the shared SharePoint folder, separate from the workspace; /handsup:setup fixes it), then finish your reply."
         @{ decision = 'block'; reason = $reason } | ConvertTo-Json -Compress | Write-Output

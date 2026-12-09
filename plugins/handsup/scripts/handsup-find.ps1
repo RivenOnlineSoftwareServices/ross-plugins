@@ -57,20 +57,22 @@ function Test-LibraryOverlap([string]$wsPath, [string]$library) {
 }
 
 function Get-Section([string]$file, [string]$heading, [int]$max) {
-    # The lines under the first heading line that starts with $heading (after any
-    # # or ** marks), up to the next heading (a line starting with # or **), blank
-    # lines skipped, at most $max. Returns @{ Ok; Found; Lines }. Ok is $false when
+    # The lines under the first Markdown heading (# to ###### then exactly $heading,
+    # optional closing #s) up to the next Markdown heading, blank lines skipped, at
+    # most $max. Bold lines and lines that merely start with the words are not
+    # headings. Returns @{ Ok; Found; Lines }. Ok is $false when
     # the file cannot be read, so a failed read is never reported as "none listed".
     $r = @{ Ok = $true; Found = $false; Lines = @() }
     $all = $null
     try { $all = [IO.File]::ReadAllLines($file, (New-Object Text.UTF8Encoding $false)) } catch { $r.Ok = $false; return $r }
     $res = New-Object System.Collections.Generic.List[string]
+    $want = '^ {0,3}#{1,6}\s+' + [regex]::Escape($heading) + '\s*#*\s*$'
     foreach ($l in $all) {
         if (-not $r.Found) {
-            if ($l.TrimStart('#', '*', ' ', "`t").StartsWith($heading, [StringComparison]::OrdinalIgnoreCase)) { $r.Found = $true }
+            if ($l -match $want) { $r.Found = $true }
             continue
         }
-        if ($l -match '^\s*(#|\*\*)') { break }
+        if ($l -match '^ {0,3}#{1,6}(\s|$)') { break }
         if ($l.Trim()) { $res.Add($l); if ($res.Count -ge $max) { break } }
     }
     $r.Lines = $res.ToArray()
