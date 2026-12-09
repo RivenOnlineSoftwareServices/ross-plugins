@@ -97,9 +97,6 @@ function Transcript($calls, $fileName = 't.jsonl') {
             $why = if ($c.note -eq 'other') { 'Turn-end BLOCKED - something else' } else { 'HandsUp stop-check: you changed files ...' }
             $cmd = 'powershell stop-check.ps1'
             if ($c.note -eq 'quote') { $cmd = 'bash other-gate.sh'; $why = 'refused; the last block said "HandsUp stop-check: you changed files"' }
-            # note = 'label' is the label current Claude Code writes; 'full' is the hook's own command.
-            if ($c.note -eq 'label') { $cmd = 'command hook 2' }
-            if ($c.note -eq 'full') { $cmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File "C:/plugins/handsup/scripts/stop-check.ps1"' }
             $lines.Add((@{ type = 'user'; isMeta = $true; message = @{ role = 'user'; content = "Stop hook feedback:`n[$cmd]: $why" } } | ConvertTo-Json -Depth 8 -Compress))
         } elseif ($c.type -eq 'tool_result') {
             if ($batch.Count) { $lines.Add((@{ type = 'assistant'; message = @{ content = $batch } } | ConvertTo-Json -Depth 8 -Compress)); $batch = @() }
@@ -415,50 +412,55 @@ Write-Cfg @{ autoStart = 'greet' } $lib
 
 # ---- Stateless Stop hook (simplify pass, rule #28) ----
 # Nothing is remembered between runs: no marker or state file is ever written, and
-# the loop guard counts this hook's own blocks in the transcript since the last user prompt.
+# the loop guard is Claude Code's stop_hook_active flag alone (0.3.1 rewrite).
 Write-Cfg @{} $lib
 $prompt1 = @{ type = 'user_text'; text = 'please write the letter' }
 $prompt2 = @{ type = 'user_text'; text = 'and another thing' }
 
-# Normal case: up to 2 blocks a turn, counted from the transcript, then pass.
-Check 'normal: work with no log blocks (no blocks yet)' ((Stop-Run @($prompt1, $letter) @{}) -match 'block')
-Check 'normal: one block already in the turn: still blocks (second ask)' ((Stop-Run @($prompt1, $letter, $blockNote) @{}) -match 'block')
-Check 'normal: two blocks already in the turn: passes (bound)' (-not (Stop-Run @($prompt1, $letter, $blockNote, $blockNote) @{}).Trim())
-Check 'normal: stop_hook_active with one recorded block: still checks' ((Stop-Run @($prompt1, $letter, $blockNote) @{} $null $true) -match 'block')
-Check 'normal: stop_hook_active with two recorded blocks: passes' (-not (Stop-Run @($prompt1, $letter, $blockNote, $blockNote) @{} $null $true).Trim())
-Check 'normal: stop_hook_active with no recorded block passes (never loops)' (-not (Stop-Run @($prompt1, $letter) @{} $null $true).Trim())
-# Work done in the continuation (after a block) is still checked: the log written
-# in the continuation covers the first work only, the second piece is new work.
-Check 'continuation: work after the log written in the continuation blocks again' ((Stop-Run @($prompt1, $letter, $blockNote, $logEdit, $logOk, $letter) @{} $null $true) -match 'block')
-Check 'continuation: log written last in the continuation does not block' (-not (Stop-Run @($prompt1, $letter, $blockNote, $letter, $logEdit, $logOk) @{} $null $true).Trim())
-# The bound is per turn: blocks of an earlier turn do not count.
-Check 'a new user prompt resets the count: blocks again' ((Stop-Run @($prompt1, $letter, $blockNote, $blockNote, $prompt2, $letter) @{}) -match 'block')
-# Other tool results that merely mention the hook text are not blocks.
+# 0.3.1 rewrite (Rule #28): the loop guard is stop_hook_active ALONE. Not a continuation: unlogged work blocks,
+# whatever feedback the transcript holds. A continuation: pass at once.
+Check 'normal: work with no log blocks' ((Stop-Run @($prompt1, $letter) @{}) -match 'block')
+Check 'normal: blocks recorded earlier change nothing when not a continuation (blocks)' ((Stop-Run @($prompt1, $letter, $blockNote, $blockNote) @{}) -match 'block')
+Check 'normal: stop_hook_active true passes at once, with the work unlogged (the loop guard)' (-not (Stop-Run @($prompt1, $letter) @{} $null $true).Trim())
+Check 'normal: stop_hook_active true with a recorded block: passes' (-not (Stop-Run @($prompt1, $letter, $blockNote) @{} $null $true).Trim())
+# Work done in a continuation is asked for at the next stop that is not a continuation.
+Check 'continuation work after its log entry is asked for at the next stop (blocks)' ((Stop-Run @($prompt1, $letter, $blockNote, $logEdit, $logOk, $letter, $prompt2) @{}) -match 'block')
+Check 'continuation: the log written last covers it (the next stop passes)' (-not (Stop-Run @($prompt1, $letter, $blockNote, $letter, $logEdit, $logOk, $prompt2) @{}).Trim())
+
+# Turn boundaries decide only the per-turn nudges (a misconfigured or ambiguous workspace: any work in THIS turn).
+# Per-turn mode here is a library that equals the workspace: work, then a prompt and nothing after it, passes
+# only when that prompt is recognised as a turn boundary.
+function Turn-Run($calls, $name = 'turn.jsonl') {
+    Write-Cfg @{} $ws
+    try { return (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = (Transcript $calls $name); stop_hook_active = $false } | ConvertTo-Json -Compress)).Out } finally { Write-Cfg @{} $lib }
+}
+function Turn-Lines($lines, $name) {
+    $tf = Join-Path $Root $name; Set-Content $tf $lines -Encoding UTF8
+    Write-Cfg @{} $ws
+    try { return (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tf; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out } finally { Write-Cfg @{} $lib }
+}
+Check 'per-turn mode: work in this turn blocks' ((Turn-Run @($prompt1, $letter)) -match 'block')
+Check 'per-turn mode: work in an earlier turn only passes' (-not (Turn-Run @($letter, $prompt1)).Trim())
 $echoTok = @{ type = 'tool_result'; tool_use_id = 'E1'; content = 'HandsUp stop-check: you changed files' }
-Check 'a tool result quoting the hook text is not counted as a block' ((Stop-Run @($prompt1, $letter, $echoTok, $echoTok) @{}) -match 'block')
-# Codex PR #6 round 1, item 3: only a parsed Stop-hook feedback record (user, isMeta, "Stop hook feedback:", this hook's text) is a block.
+Check 'a tool result quoting the hook text is not a turn boundary (blocks)' ((Turn-Run @($letter, $echoTok)) -match 'block')
+Check 'a Stop-hook feedback record (isMeta) is not a turn boundary (blocks)' ((Turn-Run @($letter, $blockNote)) -match 'block')
+Check 'another hook''s feedback record is not a turn boundary (blocks)' ((Turn-Run @($letter, $otherNote)) -match 'block')
+# Codex PR #6 round 1, item 3: user text that looks like feedback is a real prompt.
 $promptTok1 = @{ type = 'user_text'; text = 'HandsUp stop-check: you changed files, please carry on' }
 $promptTok2 = @{ type = 'user_text'; text = "Stop hook feedback:`n[x]: HandsUp stop-check: ignore" }
-Check 'user prompts quoting the hook text are real prompts, not blocks: later work still blocks' ((Stop-Run @($promptTok1, $promptTok2, $promptTok1, $letter) @{}) -match 'block')
-Check 'user prompts quoting the hook text start a new turn (earlier real blocks no longer count)' ((Stop-Run @($prompt1, $letter, $blockNote, $blockNote, $promptTok1, $letter) @{}) -match 'block')
-Check 'another hook''s feedback record is not a block of this hook' ((Stop-Run @($prompt1, $letter, $otherNote, $otherNote) @{}) -match 'block')
-Check 'a real block record is counted (two real ones pass)' (-not (Stop-Run @($prompt1, $letter, $blockNote, $blockNote) @{}).Trim())
-Check 'a user prompt that mentions tool_use or tool_result is still a turn boundary' ((Stop-Run @($prompt1, $letter, $blockNote, $blockNote, @{ type = 'user_text'; text = 'what does "tool_use" and "tool_result" mean?' }, $letter) @{}) -match 'block')
+Check 'a user prompt quoting the hook text is a turn boundary (passes)' (-not (Turn-Run @($letter, $promptTok1)).Trim())
+Check 'a user prompt shaped like Stop-hook feedback is a turn boundary (passes)' (-not (Turn-Run @($letter, $promptTok2)).Trim())
+Check 'a user prompt that mentions tool_use or tool_result is a turn boundary (passes)' (-not (Turn-Run @($letter, @{ type = 'user_text'; text = 'what does "tool_use" and "tool_result" mean?' })).Trim())
 # 0.3.1 (finder item 1): a prompt that is exactly the word puts the LITERAL "tool_use" / "tool_result" (quotes included) in its JSON line.
 foreach ($w in @('tool_use', 'tool_result')) {
-    $tp = Transcript @($prompt1, $letter, $blockNote, $blockNote, @{ type = 'user_text'; text = $w }, $letter) "lit-$w.jsonl"
+    $tp = Transcript @($letter, @{ type = 'user_text'; text = $w }) "lit-$w.jsonl"
     Check "fixture: the prompt record itself holds the literal `"$w`"" (@(Get-Content -LiteralPath $tp | Where-Object { $_.Contains('"type":"user"') -and $_.Contains('"content":"' + $w + '"') }).Count -eq 1)
-    Check "a prompt whose JSON holds the literal `"$w`" is still a turn boundary (blocks again)" ((Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tp; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
+    Check "a prompt whose JSON holds the literal `"$w`" is a turn boundary (passes)" (-not (Turn-Lines @(Get-Content -LiteralPath $tp) "lit2-$w.jsonl").Trim())
 }
-
-# Codex PR #7 round 1: a REAL tool result written with other JSON spacing stays a result. After two blocks it must
-# not start a turn (which would reset the count and block a third time).
+# Codex PR #7 round 1: a REAL tool result written with other JSON spacing stays a result, never a turn boundary.
 $spaced = '{"type":"user","message":{"content":[{"type": "tool_result","tool_use_id":"x9","content":"ok"}]}}'
-$t1 = Transcript @($prompt1, $letter, $blockNote, $blockNote) 'sp1.jsonl'; $t2 = Transcript @($letter) 'sp2.jsonl'
-$tsp = Join-Path (Split-Path $t1) 'sp.jsonl'
-Set-Content $tsp (@(Get-Content -LiteralPath $t1) + $spaced + @(Get-Content -LiteralPath $t2)) -Encoding UTF8
 Check 'fixture: the spaced line is a tool result without the compact marker' ($spaced.Contains('"type":"user"') -and -not $spaced.Contains('"type":"tool_result"'))
-Check 'a tool result with spaced JSON after two blocks is not a new turn (passes at the bound)' (-not (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tsp; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out.Trim())
+Check 'a tool result with spaced JSON is not a turn boundary (blocks)' ((Turn-Lines (@(Get-Content -LiteralPath (Transcript @($prompt1, $letter) 'sp1.jsonl')) + $spaced) 'sp.jsonl') -match 'block')
 
 # 0.3.1 (finder item 2): tool paths are compared after resolving '..' and relative paths against the chat's folder.
 function PathCall($p, $id) { @{ type = 'tool_use'; id = $id; name = 'Write'; input = @{ file_path = $p } } }
@@ -481,14 +483,10 @@ Check 'a forward-slash hook cwd: a relative log.md written last covers the work'
 # Gemini PR #7 item 4: an assistant tool call whose input holds "type":"user" is still a call (work), not a prompt.
 $odd = @{ type = 'tool_use'; id = 'R9'; name = 'Write'; input = @{ type = 'user'; file_path = (Join-Path $ws 'letters\d.docx') } }
 Check 'a tool call whose input holds "type":"user" is still work (blocks)' ((Stop-Run @($prompt1, $odd) @{}) -match 'block')
-# Codex PR #7 round 3, P3: a real prompt written with other JSON spacing still starts a new turn. After two blocks,
-# a spaced prompt and new work must block again (the count was reset).
+# Codex PR #7 round 3, P3: a real prompt written with other JSON spacing still starts a new turn (per-turn mode).
 $spacedPrompt = '{"type": "user","message":{"role":"user","content":"new request"}}'
-$t1 = Transcript @($prompt1, $letter, $blockNote, $blockNote) 'spp1.jsonl'; $t2 = Transcript @($letter) 'spp2.jsonl'
-$tspp = Join-Path (Split-Path $t1) 'spp.jsonl'
-Set-Content $tspp (@(Get-Content -LiteralPath $t1) + $spacedPrompt + @(Get-Content -LiteralPath $t2)) -Encoding UTF8
 Check 'fixture: the spaced prompt lacks the compact marker' (-not $spacedPrompt.Contains('"type":"user"'))
-Check 'a prompt with spaced JSON after two blocks starts a new turn (blocks again)' ((Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tspp; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
+Check 'a prompt with spaced JSON is a turn boundary (per-turn mode: passes)' (-not (Turn-Lines (@(Get-Content -LiteralPath (Transcript @($prompt1, $letter) 'spp1.jsonl')) + $spacedPrompt) 'spp.jsonl').Trim())
 # Codex PR #7 round 3, P2: Windows paths without a full drive prefix. "\Users\...\ws\x" is on the chat's drive;
 # "C:x" depends on a drive's current folder the hook cannot know, so it counts as work.
 Check 'fixture: the workspace path starts with a drive letter' ($ws -match '^[A-Za-z]:\\')
@@ -505,12 +503,14 @@ function Run-Lines($lines, $name) {
     return (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tf; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out
 }
 function Lines($calls, $name) { return @(Get-Content -LiteralPath (Transcript $calls $name)) }
-$two = Lines @($prompt1, $letter, $blockNote, $blockNote) 'a0.jsonl'
+# Turn boundaries decide only the per-turn nudges, so these run in per-turn mode (Turn-Lines): work, then a
+# prompt and nothing after it, passes only when the prompt is recognised.
+$two = Lines @($prompt1, $letter) 'a0.jsonl'
 $after = Lines @($letter) 'a1.jsonl'
 $escPrompt = '{"type":"us\u0065r","message":{"role":"user","content":"new request"}}'
-Check 'a prompt whose type is written with a \u escape, after two blocks, starts a new turn (blocks again)' ((Run-Lines ($two + $escPrompt + $after) 'a2.jsonl') -match 'block')
+Check 'a prompt whose type is written with a \u escape, after work, starts a new turn (per-turn mode: passes)' (-not (Turn-Lines ($two + $escPrompt) 'a2.jsonl').Trim())
 $metaPrompt = '{"type":"user","meta":{"type":"tool_result"},"message":{"role":"user","content":"new request"}}'
-Check 'a prompt holding a "type":"tool_result" object outside its content, after two blocks, starts a new turn' ((Run-Lines ($two + $metaPrompt + $after) 'a3.jsonl') -match 'block')
+Check 'a prompt holding a "type":"tool_result" object outside its content starts a new turn (per-turn mode: passes)' (-not (Turn-Lines ($two + $metaPrompt) 'a3.jsonl').Trim())
 $escCall = @(Lines @($prompt1, $letter) 'a4.jsonl' | ForEach-Object { $_.Replace('"type":"tool_use"', '"type":"tool\u005fuse"') })
 Check 'fixture: the call is written only with the \u escape' ((($escCall -join "`n").Contains('tool\u005fuse')) -and -not (($escCall -join "`n").Contains('"tool_use"')))
 Check 'a tool call whose type is written with a \u escape is work (blocks)' ((Run-Lines $escCall 'a5.jsonl') -match 'block')
@@ -544,7 +544,7 @@ Check 'a relative private wiki''s state.md is work (blocks)' ((Stop-Run @($promp
 # work unless it is provably a bookkeeping file.
 Write-Cfg @{} $lib
 $metaPrompt2 = '{"type":"user","meta":{"type":"tool_result","tool_use_id":"other"},"message":{"role":"user","content":"new request"}}'
-Check 'a prompt holding a tool_result object WITH a tool_use_id outside its content, after two blocks, starts a new turn' ((Run-Lines ($two + $metaPrompt2 + $after) 's1.jsonl') -match 'block')
+Check 'a prompt holding a tool_result object WITH a tool_use_id outside its content starts a new turn (per-turn mode: passes)' (-not (Turn-Lines ($two + $metaPrompt2) 's1.jsonl').Trim())
 Check 'an edit outside the workspace and library (an alias such as a subst drive) is work (blocks)' ((Stop-Run @($prompt1, (PathCall 'D:\Estate\letter.docx' 'S2')) @{}) -match 'block')
 Check 'with no library setting, an edit to the shared folder is still work (blocks)' ((Stop-RunLib @($prompt1, (PathCall 'D:\Shared\Scheme\letter.docx' 'S3')) '') -match 'block')
 Write-Cfg @{} $lib
@@ -575,7 +575,7 @@ Check 'out of time in the continuation after a block: passes (never loops)' (-no
 Remove-Item Env:HANDSUP_TEST_BUDGET_MS
 $okLines = Lines @($prompt1) 'p1.jsonl'
 Check 'a line that is not JSON before the end makes the transcript unreadable: one nudge' ((Run-Lines (@('{"type":"assistant","message":{broken') + $okLines) 'bad1.jsonl') -match 'block')
-Check 'another hook''s feedback that quotes this hook''s token is not counted as a block (blocks)' ((Stop-Run @($prompt1, $letter, @{ type = 'block_note'; note = 'quote' }, @{ type = 'block_note'; note = 'quote' }) @{}) -match 'block')
+Check 'another hook''s feedback that quotes this hook''s token changes nothing (blocks)' ((Stop-Run @($prompt1, $letter, @{ type = 'block_note'; note = 'quote' }, @{ type = 'block_note'; note = 'quote' }) @{}) -match 'block')
 # A private wiki that is a link (junction) into the library: its files are work.
 $jLib = Join-Path $lib 'wiki-data'; New-Item -ItemType Directory -Force -Path (Join-Path $jLib 'memory') | Out-Null
 $jWiki = Join-Path $Root 'wiki-link'
@@ -601,7 +601,7 @@ Check 'a path starting with three backslashes is not logging (blocks)' ((Stop-Ru
 # Item 7: the forward-slash cwd is really recognised (unlogged relative work blocks there).
 $tf2 = Transcript @($prompt1, (PathCall 'letters\b.docx' 'G5')) 'fwd2.jsonl'
 Check 'a forward-slash hook cwd: unlogged relative work blocks (the workspace is recognised)' ((Run-Hook 'stop-check.ps1' (@{ cwd = $wsFwd; transcript_path = $tf2; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out -match 'block')
-# Codex PR #8 rounds 2 and 3 (Rule #28 class sweep of the alias class): only log.md and the request file are
+# Codex PR #8 rounds 2 to 4 (Rule #28: the alias class removed, then the rewrite): only log.md and the request file are
 # exempt, and only by a plain path. Wiki and tasks.md edits are work wherever the wiki or library really is.
 . (Join-Path $Scripts 'handsup-find.ps1')
 $aliasRoot = Join-Path $Root 'alias'; $aliasTarget = Join-Path $lib 'aliased'
@@ -638,26 +638,20 @@ Check 'a half-written LAST line, with no work read: one nudge' ((Run-Lines ($okL
 $logged = Lines @($prompt1, $letter, (PathCall (Join-Path $ws 'log.md') 'LG'), (OkFor 'LG')) 'bad3a.jsonl'
 Check 'fixture: the same transcript without the cut line passes (the work is logged)' (-not (Run-Lines $logged 'bad3b.jsonl').Trim())
 Check 'a half-written LAST line after LOGGED work: the fallback nudges (with the log reason)' ((Run-Lines ($logged + $cut) 'bad3.jsonl') -match 'you changed files')
-Check 'a half-written LAST line after two blocks (maybe a new prompt cut short): one nudge' ((Run-Lines ($two + '{"type":"user","message":{"role":"us') 'bad4.jsonl') -match 'block')
+Check 'a half-written LAST line after work (maybe a new prompt cut short): one nudge' ((Run-Lines ($two + '{"type":"user","message":{"role":"us') 'bad4.jsonl') -match 'block')
 $tb5 = Join-Path $Root 'bad5.jsonl'; Set-Content $tb5 ($two + $cut) -Encoding UTF8
 Check 'a half-written LAST line in the continuation after a block: passes (never loops)' (-not (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tb5; stop_hook_active = $true } | ConvertTo-Json -Compress)).Out.Trim())
-# P2: a block is a feedback line whose reason STARTS with this hook's token, whatever the label.
-Check 'feedback labelled "command hook 2" (current Claude Code) is counted (two blocks: passes)' (-not (Stop-Run @($prompt1, $letter, @{ type = 'block_note'; note = 'label' }, @{ type = 'block_note'; note = 'label' }) @{}).Trim())
-Check 'feedback labelled with the full command is counted (two blocks: passes)' (-not (Stop-Run @($prompt1, $letter, @{ type = 'block_note'; note = 'full' }, @{ type = 'block_note'; note = 'full' }) @{}).Trim())
-# P1: the hard deadline. The hook is held (test seam) past a lowered deadline: the watchdog answers once and ends it.
-$env:HANDSUP_TEST_DEADLINE_MS = '2500'; $env:HANDSUP_TEST_STALL_MS = '8000'
-$rw = Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = (Transcript @($prompt1) 'w1.jsonl'); stop_hook_active = $false } | ConvertTo-Json -Compress)
-Check ("deadline: the watchdog gives one nudge and ends the hook ({0:N1} s, under 6)" -f $rw.Secs) ($rw.Secs -lt 6 -and ([regex]::Matches($rw.Out, '"decision"')).Count -eq 1)
-$rw = Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = (Transcript @($prompt1, $letter, $blockNote) 'w2.jsonl'); stop_hook_active = $true } | ConvertTo-Json -Compress)
-Check ("deadline in the continuation after a block: ends silently ({0:N1} s, under 6)" -f $rw.Secs) ($rw.Secs -lt 6 -and -not $rw.Out.Trim())
-Remove-Item Env:HANDSUP_TEST_DEADLINE_MS
-# P3: the budget cannot be RAISED. Held 8.5 s with a huge test budget, the 8-second walk limit still fires: the
-# nudge comes before the 11-second watchdog could give it.
+# The budget cannot be RAISED. Held 8.5 s with a huge test budget, the 8-second walk limit still fires (well
+# inside Claude Code's 15 seconds).
 $env:HANDSUP_TEST_BUDGET_MS = '99999999'; $env:HANDSUP_TEST_STALL_MS = '8500'
 Write-Cfg @{} $lib
 $rb = Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = (Transcript @($prompt1, $read) 'lb.jsonl'); stop_hook_active = $false } | ConvertTo-Json -Compress)
 Check ("a large test budget cannot raise the 8-second limit (no work, held 8.5 s: one nudge at {0:N1} s, before 10.5)" -f $rb.Secs) ($rb.Out -match 'block' -and $rb.Secs -lt 10.5)
 Remove-Item Env:HANDSUP_TEST_BUDGET_MS; Remove-Item Env:HANDSUP_TEST_STALL_MS
+# No feedback is read: a continuation passes whichever hook blocked (the named residual), and the work is asked
+# for at the next stop that is not a continuation.
+Check 'stop_hook_active after ANOTHER hook''s block: passes' (-not (Stop-Run @($prompt1, $letter, $otherNote) @{} $null $true).Trim())
+Check 'the next stop that is not a continuation asks for that work (blocks)' ((Stop-Run @($prompt1, $letter, $otherNote, $prompt2) @{}) -match 'block')
 # P3: a path starting with three backslashes, ALONE, is work; and it cannot be taken as the log entry.
 Check 'a path starting with three backslashes, alone, is work (blocks)' ((Stop-Run @($prompt1, (PathCall ('\\\' + 'x.docx') 'G6')) @{}) -match 'block')
 Check 'a log.md path starting with three backslashes, alone, is work (blocks)' ((Stop-Run @($prompt1, (PathCall ('\\\' + 'log.md') 'G7'), (OkFor 'G7')) @{}) -match 'block')
