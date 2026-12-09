@@ -256,18 +256,38 @@ function Test-PlainPath([string]$file) {
     # subst drive, and neither the file nor ANY folder above it, up to the drive root, is a link (a
     # junction, symbolic link or mount point: a reparse point). A bookkeeping exemption is given only to
     # such a file, so no alias can make library work look like bookkeeping (Codex PR #8 rounds 1 and 2).
+    # An existing file must also have exactly ONE name: a hard link would let an edit through this path
+    # change another file too (Codex PR #9 round 1). fsutil lists every name of the file (no admin needed).
     # A path that does not exist yet has no link. Anything that cannot be checked is not plain.
+    # The answer is kept for the run (log.md can be edited many times in one chat).
+    if (-not ($script:HandsUpPlain -is [hashtable])) { $script:HandsUpPlain = @{} }
+    if ($script:HandsUpPlain.ContainsKey($file)) { return $script:HandsUpPlain[$file] }
+    $plain = Test-PlainPathOnce $file
+    $script:HandsUpPlain[$file] = $plain
+    return $plain
+}
+
+function Test-PlainPathOnce([string]$file) {
+    # The check itself, for Test-PlainPath (above), which keeps its answer per run.
     if ($file -notmatch '^([a-z]):\\') { return $false }
     $letter = $Matches[1]
     try { if ((New-Object IO.DriveInfo ($letter + ':')).DriveType -ne [IO.DriveType]::Fixed) { return $false } } catch { return $false }
     $map = Get-SubstMap
     if ($null -eq $map -or $map.ContainsKey($letter)) { return $false }
+    if ([IO.File]::Exists($file)) {
+        try {
+            $names = @(& (Join-Path $env:SystemRoot 'System32\fsutil.exe') hardlink list $file 2>$null | Where-Object { "$_".Trim() })
+            if ($LASTEXITCODE -ne 0 -or $names.Count -ne 1) { return $false }
+        } catch { return $false }
+    }
     $d = $file.TrimEnd('\')
     while ($d.Length -gt 2) {
+        # GetAttributes is asked directly: File.Exists and Directory.Exists swallow every error (access
+        # denied, a path too long) and answer "no", which would skip the check (Gemini PR #9 finder P3-1).
+        # Only "not there (yet)" is let through; any other error means not plain.
         try {
-            if ([IO.File]::Exists($d) -or [IO.Directory]::Exists($d)) {
-                if (([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
-            }
+            if (([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
         } catch { return $false }
         $up = [IO.Path]::GetDirectoryName($d)
         if (-not $up) { break }

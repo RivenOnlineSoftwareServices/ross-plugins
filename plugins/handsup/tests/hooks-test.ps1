@@ -175,6 +175,9 @@ Check 'a single & separating a write blocks' ((Stop-Run @($amp) @{}) -match 'blo
 Check '% Delete in a pipeline blocks' ((Stop-Run @($pctDel) @{}) -match 'block')
 Check 'sort -o blocks' ((Stop-Run @($sortO) @{}) -match 'block')
 Check 'NotebookEdit in the workspace blocks' ((Stop-Run @($nb) @{}) -match 'block')
+# Gemini PR #9 finder P3-2: NotebookEdit's file is its notebook_path; an extra file_path naming an exempt file changes nothing.
+$nb2 = @{ type = 'tool_use'; name = 'NotebookEdit'; input = @{ notebook_path = (Join-Path $ws 'budget.ipynb'); file_path = (Join-Path $env:USERPROFILE 'HandsUp\request.json'); new_source = 'x = 1' } }
+Check 'NotebookEdit with an extra file_path naming the request file is still work (blocks)' ((Stop-Run @($nb2) @{}) -match 'block')
 $paren = @{ type = 'tool_use'; name = 'PowerShell'; input = @{ command = "Write-Output (Set-Content letter.txt 'changed')" } }
 $procsub = @{ type = 'tool_use'; name = 'Bash'; input = @{ command = 'cat <(touch letter.txt)' } }
 Check 'a write inside parentheses blocks' ((Stop-Run @($paren) @{}) -match 'block')
@@ -356,6 +359,9 @@ $r = (Run-Hook 'stop-check.ps1' (@{ cwd = $inLib; transcript_path = (Transcript 
 Check 'two workspaces name one library: a second ask in the same turn passes' (-not $r.Trim())
 $r = (Run-Hook 'stop-check.ps1' (@{ cwd = $inLib; transcript_path = (Transcript @($letter, $blockNote, @{ type = 'user_text'; text = 'next question' }, $letter) 'amb2.jsonl'); stop_hook_active = $false } | ConvertTo-Json -Compress)).Out
 Check 'two workspaces name one library: a new turn is nudged again (not remembered)' ($r -match 'block' -and $r -match 'more than one scheme matches')
+# Codex PR #9 round 1, P1 #2, the named residual in this mode too: another hook's block, then a new prompt with no work.
+$r = (Run-Hook 'stop-check.ps1' (@{ cwd = $inLib; transcript_path = (Transcript @($letter, $otherNote, @{ type = 'user_text'; text = 'next question' }) 'amb3.jsonl'); stop_hook_active = $false } | ConvertTo-Json -Compress)).Out
+Check 'two workspaces name one library, the residual: work, another hook''s block, a new prompt, no new work: passes' (-not $r.Trim())
 Remove-Item $ws2 -Recurse -Force
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $inLib; source = 'startup' } | ConvertTo-Json -Compress)
 Check 'one workspace names the library: it is used' ($r.Out -match 'Person: Bernard')
@@ -511,6 +517,17 @@ $escPrompt = '{"type":"us\u0065r","message":{"role":"user","content":"new reques
 Check 'a prompt whose type is written with a \u escape, after work, starts a new turn (per-turn mode: passes)' (-not (Turn-Lines ($two + $escPrompt) 'a2.jsonl').Trim())
 $metaPrompt = '{"type":"user","meta":{"type":"tool_result"},"message":{"role":"user","content":"new request"}}'
 Check 'a prompt holding a "type":"tool_result" object outside its content starts a new turn (per-turn mode: passes)' (-not (Turn-Lines ($two + $metaPrompt) 'a3.jsonl').Trim())
+# Gemini PR #9 finder P2-1: user records that are not the person's prompt start no turn (per-turn mode: the work blocks).
+$plainPrompt = '{"type":"user","message":{"role":"user","content":"new request"}}'
+Check 'fixture: a plain prompt after the work starts a new turn (per-turn mode: passes)' (-not (Turn-Lines ($two + $plainPrompt) 'n0.jsonl').Trim())
+foreach ($np in @(
+        @('a compaction summary', '{"type":"user","isCompactSummary":true,"isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"This session is being continued"}}'),
+        @('a record shown only in the transcript', '{"type":"user","isVisibleInTranscriptOnly":true,"message":{"role":"user","content":"note"}}'),
+        @('a subagent (sidechain) prompt', '{"type":"user","isSidechain":true,"message":{"role":"user","content":"subagent task"}}'),
+        @('a user record with empty content', '{"type":"user","message":{"role":"user","content":""}}'),
+        @('a user record with no content', '{"type":"user","message":{"role":"user"}}'))) {
+    Check "$($np[0]) after the work is not a turn boundary (per-turn mode: blocks)" ((Turn-Lines ($two + $np[1]) ("n-" + $np[0].Length + ".jsonl")) -match 'block')
+}
 $escCall = @(Lines @($prompt1, $letter) 'a4.jsonl' | ForEach-Object { $_.Replace('"type":"tool_use"', '"type":"tool\u005fuse"') })
 Check 'fixture: the call is written only with the \u escape' ((($escCall -join "`n").Contains('tool\u005fuse')) -and -not (($escCall -join "`n").Contains('"tool_use"')))
 Check 'a tool call whose type is written with a \u escape is work (blocks)' ((Run-Lines $escCall 'a5.jsonl') -match 'block')
@@ -561,11 +578,23 @@ Check 'fixture: the large results hold \u escapes' ((($tl -join '').Contains('\u
 $t7 = Join-Path $Root 's7b.jsonl'; Set-Content $t7 $tl -Encoding UTF8
 $sw = [Diagnostics.Stopwatch]::StartNew(); $o7 = (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $t7; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out; $secs = $sw.Elapsed.TotalSeconds
 Check ("30 MB of escaped results: the whole hook run takes {0:N1} s (under 10) and the log counts" -f $secs) ($secs -lt 10 -and -not $o7.Trim())
-# Codex PR #8 round 1: one single 40 MB line, timed as a whole hook run.
+# Codex PR #8 round 1, then Gemini PR #9 finder P2-2: one line is parsed in one call that cannot be interrupted, so a
+# line over 12 million characters is not parsed at all: one nudge, at once.
 $one = @{ type = 'tool_result'; tool_use_id = 'X99'; content = ('z' * 40000000) }
 $t8 = Transcript @($prompt1, $one, $letter, (PathCall (Join-Path $ws 'log.md') 'S8'), (OkFor 'S8')) 's8.jsonl'
 $sw = [Diagnostics.Stopwatch]::StartNew(); $o8 = (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $t8; stop_hook_active = $false } | ConvertTo-Json -Compress)).Out; $secs = $sw.Elapsed.TotalSeconds
-Check ("one 40 MB line: the whole hook run takes {0:N1} s (under 10) and the log counts" -f $secs) ($secs -lt 10 -and -not $o8.Trim())
+Check ("one 40 MB line (logged work): not parsed, one nudge in {0:N1} s (under 5)" -f $secs) ($secs -lt 5 -and $o8 -match 'you changed files')
+# A dense structured line of 11 million characters (about 2.3 s to parse on 5.1): inside the walk limit it is parsed
+# and the log counts; with the budget lowered to 2 s its estimated parse would end past the limit, so it is not
+# parsed: one nudge, quickly.
+$dense = '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"D1","content":[' + ('1,' * 5500000) + '1]}]}}'
+$dl8 = @(Lines @($prompt1) 'd8a.jsonl') + $dense + @(Lines @($letter, (PathCall (Join-Path $ws 'log.md') 'D8'), (OkFor 'D8')) 'd8b.jsonl')
+$sw = [Diagnostics.Stopwatch]::StartNew(); $o9 = Run-Lines $dl8 'd8.jsonl'; $secs = $sw.Elapsed.TotalSeconds
+Check ("a dense 11-million-character line inside the walk limit is parsed: the log counts ({0:N1} s, under 10)" -f $secs) ($secs -lt 10 -and -not $o9.Trim())
+$env:HANDSUP_TEST_BUDGET_MS = '2000'
+$sw = [Diagnostics.Stopwatch]::StartNew(); $o9 = Run-Lines $dl8 'd8c.jsonl'; $secs = $sw.Elapsed.TotalSeconds
+Remove-Item Env:HANDSUP_TEST_BUDGET_MS
+Check ("the same line, whose parse would end past a 2-second limit: not parsed, one nudge in {0:N1} s (under 2: parsing it takes longer)" -f $secs) ($secs -lt 2 -and $o9 -match 'you changed files')
 
 # Codex PR #8 round 1: the fallback when the transcript cannot be read whole. The budget can only be LOWERED
 # (HANDSUP_TEST_BUDGET_MS) to force it.
@@ -614,6 +643,8 @@ Check 'a wiki state.md in the real library folder, with the library named throug
 # The plain-path test that guards the two exemptions.
 $script:HandsUpSubst = $null
 Check 'Test-PlainPath: a file in the plain workspace is plain' (Test-PlainPath (Get-NormalPath (Join-Path $ws 'log.md') ''))
+# Gemini PR #9 finder P3-1: only "not there yet" is let through; a file and folder not yet made are plain.
+Check 'Test-PlainPath: a file not yet made, in a folder not yet made, is plain' (Test-PlainPath (Get-NormalPath (Join-Path $ws 'new-folder\new.md') ''))
 Check 'Test-PlainPath: a file under a junction two folders up is not plain' (-not (Test-PlainPath (Get-NormalPath (Join-Path $aliasRoot 'wiki\memory\x.md') '')))
 Check 'Test-PlainPath: a file whose own folder is a junction is not plain' (-not (Test-PlainPath (Get-NormalPath (Join-Path $jWiki 'x.md') '')))
 Check 'Test-PlainPath: a UNC path (also the loopback share of a local drive) is not plain' (-not (Test-PlainPath (Get-NormalPath ('\\localhost\c$\x\log.md') '')))
@@ -631,6 +662,24 @@ if ($free.Count -gt 0) {
         Check 'log.md reached through a subst drive is not logging (blocks)' ((Stop-Run @($prompt1, $letter, (PathCall ($sd + '\ws\log.md') 'D2'), (OkFor 'D2')) @{}) -match 'block')
     } finally { & subst.exe $sd /D | Out-Null }
 } else { Check 'a free drive letter for the subst test' $false }
+# Codex PR #9 round 1, P1: a HARD link gives one file two names, so an exempt name that is a hard link is work.
+$reqPath = Join-Path $env:USERPROFILE 'HandsUp\request.json'; $libFile = Join-Path $lib '01 Admin\register.txt'
+Set-Content $libFile 'x'
+if (Test-Path -LiteralPath $reqPath) { Remove-Item -LiteralPath $reqPath -Force }
+New-Item -ItemType HardLink -Path $reqPath -Target $libFile | Out-Null
+try {
+    Check 'fixture: the request file is a hard link to a library file (two names)' (@(& fsutil.exe hardlink list $reqPath | Where-Object { "$_".Trim() }).Count -eq 2)
+    $script:HandsUpPlain = @{}
+    Check 'Test-PlainPath: a file with a second (hard link) name is not plain' (-not (Test-PlainPath (Get-NormalPath $reqPath '')))
+    Check 'the request file as a hard link to a library file: writing it is work (blocks)' ((Stop-Run @($prompt1, (PathCall $reqPath 'H1')) @{}) -match 'block')
+} finally { Remove-Item -LiteralPath $reqPath -Force }
+$lp2 = Join-Path $lib 'log-alias.md'
+if (-not (Test-Path -LiteralPath $lp)) { Set-Content $lp '- log' }
+New-Item -ItemType HardLink -Path $lp2 -Target $lp | Out-Null
+try {
+    Check 'log.md with a second (hard link) name in the library: written last, it is not logging (blocks)' ((Stop-Run @($prompt1, $letter, (PathCall $lp 'H2'), (OkFor 'H2')) @{}) -match 'you changed files')
+} finally { Remove-Item -LiteralPath $lp2 -Force }
+Check 'fixture: log.md has one name again, and written last it covers the work' (-not (Stop-Run @($prompt1, $letter, (PathCall $lp 'H3'), (OkFor 'H3')) @{}).Trim())
 Write-Cfg @{} $lib
 # P2: any line that is not JSON, the last included, makes the transcript unreadable: one nudge.
 $cut = '{"type":"assistant","mess'
@@ -638,7 +687,13 @@ Check 'a half-written LAST line, with no work read: one nudge' ((Run-Lines ($okL
 $logged = Lines @($prompt1, $letter, (PathCall (Join-Path $ws 'log.md') 'LG'), (OkFor 'LG')) 'bad3a.jsonl'
 Check 'fixture: the same transcript without the cut line passes (the work is logged)' (-not (Run-Lines $logged 'bad3b.jsonl').Trim())
 Check 'a half-written LAST line after LOGGED work: the fallback nudges (with the log reason)' ((Run-Lines ($logged + $cut) 'bad3.jsonl') -match 'you changed files')
-Check 'a half-written LAST line after work (maybe a new prompt cut short): one nudge' ((Run-Lines ($two + '{"type":"user","message":{"role":"us') 'bad4.jsonl') -match 'block')
+# Codex PR #9 round 1, P2: a blank line is not a record, so the transcript is not whole: one nudge, after LOGGED work
+# too (only the fallback can block there).
+Check 'a blank line after LOGGED work: the fallback nudges' ((Run-Lines ($logged + '') 'blank1.jsonl') -match 'you changed files')
+Check 'a blank line in the middle, before LOGGED work: the fallback nudges' ((Run-Lines (@($logged[0], '') + $logged[1..($logged.Count - 1)]) 'blank2.jsonl') -match 'you changed files')
+# Gemini PR #9 finder P3-3: in per-turn mode the complete prompt after the work passes, so only the cut line can block.
+Check 'fixture: per-turn mode, the work then a complete prompt passes' (-not (Turn-Lines ($two + $plainPrompt) 'bad4a.jsonl').Trim())
+Check 'per-turn mode, the work then a half-written LAST line (maybe a new prompt cut short): one nudge' ((Turn-Lines ($two + '{"type":"user","message":{"role":"us') 'bad4.jsonl') -match 'block')
 $tb5 = Join-Path $Root 'bad5.jsonl'; Set-Content $tb5 ($two + $cut) -Encoding UTF8
 Check 'a half-written LAST line in the continuation after a block: passes (never loops)' (-not (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tb5; stop_hook_active = $true } | ConvertTo-Json -Compress)).Out.Trim())
 # The budget cannot be RAISED. Held 8.5 s with a huge test budget, the 8-second walk limit still fires (well
@@ -652,6 +707,10 @@ Remove-Item Env:HANDSUP_TEST_BUDGET_MS; Remove-Item Env:HANDSUP_TEST_STALL_MS
 # for at the next stop that is not a continuation.
 Check 'stop_hook_active after ANOTHER hook''s block: passes' (-not (Stop-Run @($prompt1, $letter, $otherNote) @{} $null $true).Trim())
 Check 'the next stop that is not a continuation asks for that work (blocks)' ((Stop-Run @($prompt1, $letter, $otherNote, $prompt2) @{}) -match 'block')
+# Codex PR #9 round 1, P1 #2, accepted as a named residual: a wrong setup (per-turn mode) after another hook's block
+# and a new prompt does not ask again for the earlier turn's work; the setup nudge repeats at the next turn with work.
+Check 'misconfigured, the residual: work, another hook''s block, a new prompt, no new work: passes' (-not (Turn-Run @($prompt1, $letter, $otherNote, $prompt2)).Trim())
+Check 'misconfigured, the residual: the next turn with work is nudged to fix the setup (blocks)' ((Turn-Run @($prompt1, $letter, $otherNote, $prompt2, $letter)) -match 'library folder that equals')
 # P3: a path starting with three backslashes, ALONE, is work; and it cannot be taken as the log entry.
 Check 'a path starting with three backslashes, alone, is work (blocks)' ((Stop-Run @($prompt1, (PathCall ('\\\' + 'x.docx') 'G6')) @{}) -match 'block')
 Check 'a log.md path starting with three backslashes, alone, is work (blocks)' ((Stop-Run @($prompt1, (PathCall ('\\\' + 'log.md') 'G7'), (OkFor 'G7')) @{}) -match 'block')
@@ -687,22 +746,24 @@ foreach ($n in @('library-map', 'changed-files', 'xlsx-lookup')) {
 $fixedLm = Launcher 'library-map'
 $lmCall = ShellCall (Launcher 'library-map')
 function Exempt($calls) { return (-not (Stop-Run $calls @{}).Trim()) }
+# Gemini PR #9 finder P3-4: "not exempt" must be a real block decision, not just any output.
+function Blocks($calls) { return ((Stop-Run $calls @{}) -match '"decision":"block"') }
 Check 'hook running from the recorded user install: the launcher is exempt' (Exempt @($prompt1, $lmCall))
 $env:CLAUDE_PLUGIN_ROOT = $ownRoot.Replace([string][char]92, '/')
 Check 'CLAUDE_PLUGIN_ROOT naming the same install (forward slashes): still exempt' (Exempt @($prompt1, $lmCall))
 $env:CLAUDE_PLUGIN_ROOT = (Join-Path $Root 'some-other-install')
-Check 'hook running from a DIFFERENT root than the recorded user install: the launcher counts as work (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Check 'hook running from a DIFFERENT root than the recorded user install: the launcher counts as work (blocks)' (Blocks @($prompt1, $lmCall))
 $env:CLAUDE_PLUGIN_ROOT = $null
 Set-Record @(@{ scope = 'user'; installPath = (Join-Path $Root 'some-other-install') })
-Check 'recorded user install is another folder than the hook''s root: the launcher counts as work (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Check 'recorded user install is another folder than the hook''s root: the launcher counts as work (blocks)' (Blocks @($prompt1, $lmCall))
 Set-Record @(@{ scope = 'user'; installPath = $ownRoot }, @{ scope = 'project'; installPath = $ownRoot })
-Check 'user AND project entries (unsupported): no exemption (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Check 'user AND project entries (unsupported): no exemption (blocks)' (Blocks @($prompt1, $lmCall))
 Set-Record @(@{ scope = 'project'; installPath = $ownRoot })
-Check 'project-only entry (unsupported): no exemption (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Check 'project-only entry (unsupported): no exemption (blocks)' (Blocks @($prompt1, $lmCall))
 Set-Record $null
-Check 'no handsup@ross entry: no exemption (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Check 'no handsup@ross entry: no exemption (blocks)' (Blocks @($prompt1, $lmCall))
 Remove-Item -LiteralPath (Join-Path $Root '.claude\plugins\installed_plugins.json') -Force
-Check 'no installed_plugins.json: no exemption (blocks)' (-not (Exempt @($prompt1, $lmCall)))
+Check 'no installed_plugins.json: no exemption (blocks)' (Blocks @($prompt1, $lmCall))
 Set-Record @(@{ scope = 'user'; installPath = $ownRoot })
 foreach ($evil in @(
         ($fixedLm + ' extra'),
@@ -873,7 +934,7 @@ $st = Get-Content -LiteralPath (Join-Path $tpl 'private-wiki\state.md') -Raw -En
 $pw = Get-Content -LiteralPath (Join-Path $tpl 'private-wiki-claude.md') -Raw -Encoding UTF8
 Check 'state.md: rewrite timing matches private-wiki-claude.md' ($st -match 'after each finished piece of work' -and $st -notmatch 'end of each working session' -and $pw -match 'After each finished piece of work')
 
-$env:USERPROFILE = $realProfile; $env:LOCALAPPDATA = $realLocal
+$env:USERPROFILE = $realProfile; $env:LOCALAPPDATA = $realLocal; $env:CLAUDE_PLUGIN_ROOT = $savedPluginRoot
 
 # Codex (full-file review): the test refuses a -Root it did not create, and deletes nothing there.
 $guard = Join-Path $Root 'guard-root'

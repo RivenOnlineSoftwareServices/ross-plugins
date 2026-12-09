@@ -538,7 +538,7 @@ $pf = New-Profile 'relative'
 Set-InstallRecord $pf @(@{ scope = 'user'; installPath = '.claude\plugins\cache\ross\handsup\0.2.3'; version = '0.2.3' })
 # Run from the profile folder, the relative path resolves into the real cache, where a runnable copy sits: stage 1
 # passes it on (it is inside the cache) and stage 2 refuses any installPath that is not a drive path, so nothing runs.
-Test-Launch 'a relative installPath from the profile folder (a runnable copy at that path): stage 2 refuses, nothing runs' $pf 'LAUNCH ERROR: installPath is not a drive path' 92 'RAN'
+Test-Launch 'a relative installPath from the profile folder (a runnable copy at that path): stage 2 refuses, nothing runs' $pf 'LAUNCH ERROR: installPath is not a drive path' 92 'RAN' $pf
 # 0.3.1 (finder item 8): the same relative installPath from another folder that holds the same relative tree
 # resolves outside the profile's cache, so stage 1 refuses it (93) and the other folder's copy never runs.
 $otherCwd = Join-Path $savedRoot 'prof-relative-cwd'
