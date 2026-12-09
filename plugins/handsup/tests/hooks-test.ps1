@@ -439,26 +439,36 @@ Check 'another hook''s feedback record is not a block of this hook' ((Stop-Run @
 Check 'a real block record is counted (two real ones pass)' (-not (Stop-Run @($prompt1, $letter, $blockNote, $blockNote) @{}).Trim())
 Check 'a user prompt that mentions tool_use or tool_result is still a turn boundary' ((Stop-Run @($prompt1, $letter, $blockNote, $blockNote, @{ type = 'user_text'; text = 'what does "tool_use" and "tool_result" mean?' }, $letter) @{}) -match 'block')
 
-# Item 2: only the exact fixed command of THIS plugin's scripts counts as read-only.
-$scr = ((Resolve-Path -LiteralPath $Scripts).Path -replace '\\', '/')
+# Item 2 (PR #6 rounds 1 and 2): only the three EXACT fixed launcher commands count as read-only. The launcher
+# holds no path, so there is no path to forge and no ".." to resolve: any other command is judged by the normal rules.
 function ShellCall($cmd) { @{ type = 'tool_use'; name = 'Bash'; input = @{ command = $cmd } } }
-$fixedLm = 'powershell -NoProfile -ExecutionPolicy Bypass -File "' + $scr + '/library-map.ps1"'
-Check 'the fixed library-map command is read-only (does not block)' (-not (Stop-Run @($prompt1, (ShellCall $fixedLm)) @{}).Trim())
-Check 'the fixed changed-files command is read-only' (-not (Stop-Run @($prompt1, (ShellCall ($fixedLm -replace 'library-map', 'changed-files'))) @{}).Trim())
-$d = [char]36
+$bsl = [string][char]92; $dl = [string][char]36
+function Launcher([string]$name) {
+    # Written out here on purpose (not taken from the script), so a change to either side is caught.
+    return "powershell -NoProfile -ExecutionPolicy Bypass -Command '& (Get-ChildItem -LiteralPath ${dl}env:USERPROFILE${bsl}.claude${bsl}plugins${bsl}cache${bsl}ross${bsl}handsup -Recurse -Filter $name.ps1 | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName; exit ${dl}LASTEXITCODE'"
+}
+foreach ($n in @('library-map', 'changed-files', 'xlsx-lookup')) {
+    Check "the fixed $n launcher is read-only (does not block)" (-not (Stop-Run @($prompt1, (ShellCall (Launcher $n))) @{}).Trim())
+}
+$fixedLm = Launcher 'library-map'
 foreach ($evil in @(
-        ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $d + '(touch x)/scripts/library-map.ps1"'),
-        ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $d + 'HOME/scripts/library-map.ps1"'),
-        ('powershell -NoProfile -ExecutionPolicy Bypass -File "C:/elsewhere/scripts/library-map.ps1"'),
-        ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $scr + '/../scripts/library-map.ps1"'),
         ($fixedLm + ' extra'),
         ($fixedLm + '; touch x'),
         ($fixedLm + ' > out.txt'),
         ($fixedLm + ' && rm y'),
         ($fixedLm + ' | tee z'),
         ('touch x' + [char]10 + $fixedLm),
-        ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $scr + '/docx-to-text.ps1"'))) {
-    Check "a command that only looks like the fixed one counts as work: $evil" ((Stop-Run @($prompt1, (ShellCall $evil)) @{}) -match 'block')
+        ($fixedLm + [char]10 + 'touch x'),
+        ($fixedLm -replace 'library-map', 'docx-to-text'),
+        ($fixedLm -replace 'library-map', 'new-letter'),
+        ($fixedLm -replace 'library-map', ('..' + $bsl + 'evil')),
+        ($fixedLm -replace 'cache', ('cache' + $bsl + '..')),
+        $fixedLm.ToUpperInvariant(),
+        ($fixedLm -replace 'Bypass', 'Bypass -Foo'),
+        ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + $dl + '(touch x)/scripts/library-map.ps1"'),
+        ('powershell -NoProfile -ExecutionPolicy Bypass -File "C:/elsewhere/scripts/library-map.ps1"'),
+        ('powershell -NoProfile -ExecutionPolicy Bypass -File "' + ((Resolve-Path -LiteralPath $Scripts).Path -replace '\\', '/') + '/library-map.ps1"'))) {
+    Check "a command that only looks like a fixed launcher counts as work: $($evil -replace '\s+', ' ')" ((Stop-Run @($prompt1, (ShellCall $evil)) @{}) -match 'block')
 }
 
 # Item 6: the block reason has one unambiguous order, and nothing after the log.

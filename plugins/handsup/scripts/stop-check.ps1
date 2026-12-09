@@ -91,16 +91,13 @@ function Test-ReadOnly([string]$cmd) {
     $c = $cmd.ToLowerInvariant()
     # The plugin's own read-only scripts (library map, changed files, register lookup),
     # run exactly as the skills say, only read.
-    # Only the exact fixed command, for a script in THIS plugin's own scripts folder
-    # (compared after normalising), and only when the text holds no shell
-    # metacharacter or expansion ($ ` ; | & > < or a line break): otherwise the
-    # shell could run something else before the script starts.
-    if ($c -notmatch '[$`;|&<>%\r\n]') {
-        $fx = [regex]::Match($c.Trim(), '^powershell(?:\.exe)? -noprofile -executionpolicy bypass -file "([^"]+)"\z')
-        if ($fx.Success) {
-            $own = Get-NormalPath $PSScriptRoot
-            foreach ($n in @('library-map', 'changed-files', 'xlsx-lookup')) { if ((Get-NormalPath $fx.Groups[1].Value) -eq "$own\$n.ps1") { return $true } }
-        }
+    # Only one of three EXACT fixed launcher commands (the skills' text), compared as whole
+    # strings, case-sensitively. The launcher holds no path: it finds the plugin folder
+    # itself, so there is no path to forge, no '..' to resolve and nothing to expand.
+    # Anything else (an extra argument, another script name, a chained command) is not
+    # an exception and goes through the normal rules below.
+    foreach ($n in @('library-map', 'changed-files', 'xlsx-lookup')) {
+        if ($cmd.Trim() -ceq ("powershell -NoProfile -ExecutionPolicy Bypass -Command '& (Get-ChildItem -LiteralPath `$env:USERPROFILE\.claude\plugins\cache\ross\handsup -Recurse -Filter $n.ps1 | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName; exit `$LASTEXITCODE'")) { return $true }
     }
     if ($c -match '[<>(){}`]') { return $false }
     # A single & also separates commands in Bash (ls & rm x), so it splits too.

@@ -54,7 +54,7 @@ function Run-Script([string]$name, [string]$cwd = $Root) {
     # A script run with nothing on its command line, from $cwd.
     $env:USERPROFILE = $Root
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    Push-Location $cwd
+    Push-Location -LiteralPath $cwd
     $o = (powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $scriptsDir "$name.ps1") 2>&1 | Out-String)
     $script:lastExit = $LASTEXITCODE
     Pop-Location; $ErrorActionPreference = $old; $env:USERPROFILE = $realProfile
@@ -63,23 +63,30 @@ function Run-Script([string]$name, [string]$cwd = $Root) {
 
 # ---- Shipped commands ----
 $bash = @('C:\Program Files\Git\bin\bash.exe', 'C:\Program Files (x86)\Git\bin\bash.exe') | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+function Launcher([string]$name) {
+    # The one command form the skills ship: it finds the plugin folder itself, so no plugin path is ever
+    # substituted or typed into command text (an install path with $ ( ) a backtick or a curly quote cannot
+    # change what runs). Written out here on purpose, so the skill text and the Stop hook are held to it.
+    $bs = [string][char]92; $dl = [string][char]36
+    return "powershell -NoProfile -ExecutionPolicy Bypass -Command '& (Get-ChildItem -LiteralPath ${dl}env:USERPROFILE${bs}.claude${bs}plugins${bs}cache${bs}ross${bs}handsup -Recurse -Filter $name.ps1 | Sort-Object LastWriteTime -Descending | Select-Object -First 1).FullName; exit ${dl}LASTEXITCODE'"
+}
 function Get-Shipped([string]$skill, [string]$script) {
-    # The fixed command a skill tells Claude to run for this script, with the plugin folder filled in.
+    # The fixed command a skill tells Claude to run for this script, or $null when its text does not hold it.
     # <skills>\<skill>\SKILL.md, or a drafts folder holding <skill>-SKILL.md files.
     $f = Join-Path $Skills "$skill\SKILL.md"
     if (-not (Test-Path -LiteralPath $f)) { $f = Join-Path $Skills "$skill-SKILL.md" }
     if (-not (Test-Path -LiteralPath $f)) { return $null }
     $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8
-    $m = [regex]::Match($t, '`(powershell -NoProfile -ExecutionPolicy Bypass -File "\$\{CLAUDE_PLUGIN_ROOT\}/scripts/' + [regex]::Escape($script) + '\.ps1")`')
-    if (-not $m.Success) { return $null }
-    return $m.Groups[1].Value.Replace('${CLAUDE_PLUGIN_ROOT}', $plugFwd)
+    $cmd = Launcher $script
+    if ($t.Contains([string][char]96 + $cmd + [string][char]96)) { return $cmd }
+    return $null
 }
 function Run-Command([string]$cmd, [string]$shell, [string]$cwd = $Root) {
     # Runs command text as the named tool would: bash through a script file, PowerShell through -EncodedCommand
     # (both avoid the native-argument quoting of Windows PowerShell 5.1 altering the text under test).
     $env:USERPROFILE = $Root
     $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-    Push-Location $cwd
+    Push-Location -LiteralPath $cwd
     if ($shell -eq 'bash') {
         $sh = Join-Path $Root 'cmd.sh'
         [IO.File]::WriteAllText($sh, ($cmd + "`n"), (New-Object Text.UTF8Encoding $false))
@@ -95,6 +102,14 @@ function Run-Command([string]$cmd, [string]$shell, [string]$cwd = $Root) {
 }
 $shells = @('powershell'); if ($bash) { $shells += 'bash' } else { 'SKIP bash: Git Bash not found, shipped commands run in PowerShell only' }
 
+# The plugin cache the launcher searches ($env:USERPROFILE\.claude\plugins\cache\ross\handsup), faked inside the scratch folder.
+function New-FakeCache([string]$profileDir) {
+    $c = Join-Path $profileDir '.claude\plugins\cache\ross\handsup\0.3.0'
+    New-Item -ItemType Directory -Force $c | Out-Null
+    Copy-Item -LiteralPath $scriptsDir -Destination (Join-Path $c 'scripts') -Recurse
+}
+New-FakeCache $Root
+
 # ---- Fixture: a library with a junction to the outside, a hidden folder, a deep tree, an archive, names that must never appear ----
 $lib = Join-Path $Root 'lib'; $outside = Join-Path $Root 'outside'
 New-Item -ItemType Directory -Force (Join-Path $lib 'A\b2\c3\d4'), (Join-Path $lib 'A\.hid\B'), (Join-Path $lib 'Old Archive\x'), (Join-Path $outside 'secret-folder') | Out-Null
@@ -109,7 +124,7 @@ cmd /c mklink /J (Join-Path $lib 'A\jx') $outside | Out-Null
 # 1. library-map through the shipped command, in each shell.
 foreach ($sh in $shells) {
     $cmd = Get-Shipped 'setup' 'library-map'
-    Check "setup/SKILL.md ships a fixed library-map command ($sh)" ($cmd -and $cmd -notmatch "'" -and $cmd -notmatch '<')
+    Check "setup/SKILL.md ships a fixed library-map command ($sh)" ($cmd -and $cmd -notmatch 'CLAUDE_PLUGIN_ROOT' -and $cmd -notmatch '<')
     if (-not $cmd) { continue }
     Write-Req @{ script = 'library-map'; library = $lib }
     $o = Run-Command $cmd $sh
@@ -224,7 +239,7 @@ function Write-Ws($library, $settings) {
 Write-Ws $cfLib @{}
 foreach ($sh in $shells) {
     $cmd = Get-Shipped 'start' 'changed-files'
-    Check "start/SKILL.md ships a fixed changed-files command ($sh)" ($cmd -and $cmd -notmatch "'" -and $cmd -notmatch '<')
+    Check "start/SKILL.md ships a fixed changed-files command ($sh)" ($cmd -and $cmd -notmatch 'CLAUDE_PLUGIN_ROOT' -and $cmd -notmatch '<')
     if (-not $cmd) { continue }
     $o = Run-Command $cmd $sh $wsDir
     Check "changed-files via the shipped command ($sh): a curly-quote, injection-shaped library lists its recent file between markers" ($script:lastExit -eq 0 -and $o -match '(?s)BEGIN FILE NAMES.*new file\.txt.*END FILE NAMES' -and $o -notmatch '(?m)^INJECTED')
@@ -291,7 +306,7 @@ $docxQ = Join-Path $docs ("O" + $q + "Brien rules.docx")
 New-Docx $docxQ '<w:p><w:r><w:t>Rule one text</w:t></w:r></w:p>'
 foreach ($sh in $shells) {
     $cmd = Get-Shipped 'setup' 'docx-to-text'
-    Check "setup/SKILL.md ships a fixed docx-to-text command ($sh)" ($cmd -and $cmd -notmatch "'" -and $cmd -notmatch '<')
+    Check "setup/SKILL.md ships a fixed docx-to-text command ($sh)" ($cmd -and $cmd -notmatch 'CLAUDE_PLUGIN_ROOT' -and $cmd -notmatch '<')
     if (-not $cmd) { continue }
     $outMd = Join-Path $docs "copy-$sh.md"
     Write-Req @{ script = 'docx-to-text'; path = $docxQ; out = $outMd; replace = $false }
@@ -319,7 +334,7 @@ $draft = Join-Path $draftDir '_draft-1.txt'
 [IO.File]::WriteAllText($draft, ("title: Notice`nBody paragraph one`n> Quoted rule " + $q + "s text`n"), (New-Object Text.UTF8Encoding $false))
 foreach ($sh in $shells) {
     $cmd = Get-Shipped 'letter' 'new-letter'
-    Check "letter/SKILL.md ships a fixed new-letter command ($sh)" ($cmd -and $cmd -notmatch "'" -and $cmd -notmatch '<')
+    Check "letter/SKILL.md ships a fixed new-letter command ($sh)" ($cmd -and $cmd -notmatch 'CLAUDE_PLUGIN_ROOT' -and $cmd -notmatch '<')
     if (-not $cmd) { continue }
     Write-Req @{ script = 'new-letter'; template = $letterhead; content = $draft; outDir = $draftDir; baseName = "2026-12-09-test-$sh"; pdf = $false }
     $o = Run-Command $cmd $sh
@@ -344,14 +359,11 @@ New-Zip $xlsx ([ordered]@{
     'xl/workbook.xml' = '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Owners" sheetId="1" r:id="rId1"/></sheets></workbook>'
     'xl/_rels/workbook.xml.rels' = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
     'xl/worksheets/sheet1.xml' = $sheet })
-$cache = Join-Path $Root '.claude\plugins\cache\ross\handsup\0.3.0'
-New-Item -ItemType Directory -Force $cache | Out-Null
-Copy-Item -LiteralPath $scriptsDir -Destination (Join-Path $cache 'scripts') -Recurse
 $tplText = Get-Content -LiteralPath (Join-Path $plug 'templates\wiki-claude.md') -Raw -Encoding UTF8
-$lm = [regex]::Match($tplText, '(?m)^\s*`(\$s = Get-ChildItem [^`]+)`\s*$')
-Check 'wiki-claude.md ships a fixed lookup command (no register path or search text in it)' ($lm.Success -and $lm.Groups[1].Value -notmatch '-Path' -and $lm.Groups[1].Value -notmatch '-Find' -and $lm.Groups[1].Value -notmatch '<')
+$lookup = Launcher 'xlsx-lookup'
+$lm = [pscustomobject]@{ Success = $tplText.Contains([string][char]96 + $lookup + [string][char]96) }
+Check 'wiki-claude.md ships the fixed xlsx-lookup launcher (no register path or search text in it)' ($lm.Success -and $lookup -notmatch '-Path' -and $lookup -notmatch '-Find')
 if ($lm.Success) {
-    $lookup = $lm.Groups[1].Value
     Write-Req @{ script = 'xlsx-lookup'; path = $xlsx; find = ('O' + $q + 'Brien') }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup via the shipped command: a curly-quote register name and search text work, exit 0' ($script:lastExit -eq 0 -and $o -match 'Brien' -and $o -notmatch 'Smith')
@@ -367,7 +379,7 @@ if ($lm.Success) {
     foreach ($badMax in @('"many"', '1.5', '0', '-1', '51', 'true', 'null', '[3]', '99999999999999999999999999', '1e999')) {
         Write-Req ('{"script": "xlsx-lookup", "path": ' + (ConvertTo-Json $xlsx -Compress) + ', "find": "12", "max": ' + $badMax + '}')
         $o = Run-Command $lookup 'powershell'
-        Check "xlsx-lookup rejects max $badMax through REQUEST ERROR (exit 2, 'max must be 1 to 50')" ($script:lastExit -eq 2 -and $o -match '^REQUEST ERROR: (max must be 1 to 50|the request file could not be read)')
+        Check "xlsx-lookup rejects max $badMax through REQUEST ERROR (exit 2, 'max must be 1 to 50')" ($script:lastExit -eq 2 -and $o -match $(if ($badMax -eq '1e999') { '^REQUEST ERROR: (max must be 1 to 50|the request file could not be read)' } else { '^REQUEST ERROR: max must be 1 to 50' }))
     }
     foreach ($goodMax in @('1', '50')) {
         Write-Req ('{"script": "xlsx-lookup", "path": ' + (ConvertTo-Json $xlsx -Compress) + ', "find": "12", "max": ' + $goodMax + '}')
@@ -379,22 +391,43 @@ if ($lm.Success) {
     Check 'xlsx-lookup rejects a relative register path (exit 2)' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: path must be a full path')
 }
 
+# 4b. Install paths holding shell metacharacters (Codex PR #6 round 2, item 1). The shipped launcher never holds the
+# plugin path (it finds the plugin under %USERPROFILE%), so a profile or install folder named with $( ) $HOME, a
+# backtick or a curly quote changes nothing: the script runs, and nothing in the name is executed.
+$savedRoot = $Root; $savedReq = $reqFile
+$dlr = [string][char]36; $btk = [string][char]96
+foreach ($pn in @(("p" + $dlr + "(touch pwned.txt)"), ("p" + $dlr + "(calc)"), ("p" + $dlr + "HOME"), ("p" + $btk + "x" + $btk), ("p" + $q + "s"), ("p" + [char]0x2018 + "s"))) {
+    $prof = Join-Path $savedRoot $pn
+    [void][IO.Directory]::CreateDirectory((Join-Path $prof 'HandsUp'))
+    $cdir = Join-Path $prof '.claude\plugins\cache\ross\handsup\0.3.0\scripts'
+    [void][IO.Directory]::CreateDirectory($cdir)
+    foreach ($sf in [IO.Directory]::GetFiles($scriptsDir)) { [IO.File]::Copy($sf, (Join-Path $cdir ([IO.Path]::GetFileName($sf)))) }
+    foreach ($sh in $shells) {
+        $Root = $prof; $reqFile = Join-Path $prof 'HandsUp\request.json'
+        $cmd = Get-Shipped 'setup' 'library-map'
+        Write-Req @{ script = 'library-map'; library = $lib }
+        $o = Run-Command $cmd $sh
+        $pwned = ([IO.File]::Exists((Join-Path $prof 'pwned.txt')) -or [IO.File]::Exists((Join-Path $savedRoot 'pwned.txt')))
+        $Root = $savedRoot; $reqFile = $savedReq
+        Check "install path '$pn' ($sh): the launcher still runs the script (exit 0, scanned) and nothing in the name was executed" ($cmd -and $script:lastExit -eq 0 -and $o -match 'BEGIN FOLDER NAMES' -and -not $pwned)
+    }
+}
+
 # 5. Sweep: no skill or template tells Claude to put an input on a command line.
 $texts = @(Get-ChildItem -LiteralPath $Skills -Recurse -Filter '*SKILL.md' | ForEach-Object { $_.FullName }) + @(Get-ChildItem -LiteralPath (Join-Path $plug 'templates') -Recurse -File -Filter '*.md' | ForEach-Object { $_.FullName })
 $bad = @()
 $quoteChars = "'" + [string][char]0x2018 + [char]0x2019 + [char]0x201A + [char]0x201B
 function Test-FixedCommand([string]$span) {
-    # One COMPLETE command, anchored at both ends: exactly one of the fixed commands, with nothing before
-    # or after it (no extra argument, switch, second command or prefix).
-    $a = $span -cmatch '^powershell -NoProfile -ExecutionPolicy Bypass -File "\$\{CLAUDE_PLUGIN_ROOT\}/scripts/(library-map|changed-files|docx-to-text|new-letter|xlsx-lookup|<script>)\.ps1"$'
-    $b = $span -cmatch '^\$s = Get-ChildItem -LiteralPath "\$env:USERPROFILE\\\.claude\\plugins\\cache\\ross\\handsup" -Recurse -Filter ''xlsx-lookup\.ps1'' \| Sort-Object LastWriteTime -Descending \| Select-Object -First 1; powershell -NoProfile -ExecutionPolicy Bypass -File \$s\.FullName$'
-    return ($a -or $b)
+    # One COMPLETE command, compared whole and case-sensitively: exactly one of the fixed launchers, with
+    # nothing before or after it (no extra argument, switch, second command or prefix).
+    foreach ($n in @('library-map', 'changed-files', 'docx-to-text', 'new-letter', 'xlsx-lookup', '<script>')) { if ($span -ceq (Launcher $n)) { return $true } }
+    return $false
 }
 # The checker itself: the fixed commands pass, and every one of these (an appended argument of any kind, a
 # second command, a prefix) fails.
-$okCmd = 'powershell -NoProfile -ExecutionPolicy Bypass -File "${CLAUDE_PLUGIN_ROOT}/scripts/library-map.ps1"'
+$okCmd = Launcher 'library-map'
 Check 'sweep checker: the fixed command passes' (Test-FixedCommand $okCmd)
-foreach ($neg in @(($okCmd + " 'C:\evil'"), ($okCmd + ' C:\evil'), ($okCmd + ' evil'), ($okCmd + ' -Verbose'), ($okCmd + ' -Path x'), ($okCmd + '; calc'), ($okCmd + ' | more'), ('echo hi; ' + $okCmd), ($okCmd -replace 'library-map', 'other-script'))) {
+foreach ($neg in @(($okCmd + " 'C:\evil'"), ($okCmd + ' C:\evil'), ($okCmd + ' evil'), ($okCmd + ' -Verbose'), ($okCmd + ' -Path x'), ($okCmd + '; calc'), ($okCmd + ' | more'), ('echo hi; ' + $okCmd), ($okCmd -replace 'library-map', 'other-script'), ($okCmd -replace 'Bypass', 'Bypass -Foo'), ($okCmd + (' ' + [char]10 + 'x')))) {
     Check "sweep checker rejects: $neg" (-not (Test-FixedCommand $neg))
 }
 foreach ($f in $texts) {
