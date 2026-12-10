@@ -469,10 +469,10 @@ if ($lm.Success) {
     }
     # With keyHeader, a unit such as 305A is an exact match in that column only (not a part of another cell).
     $alnum = Join-Path $docs 'Lettered units.xlsx'
-    New-Book $alnum ((Row 1 @('Door no', 'Owner', 'Email')) + (Row 2 @('305A', 'Alpha Owner', 'a@x.test')) + (Row 3 @('305AB', 'Beta Owner', '305a@x.test')))
+    New-Book $alnum ((Row 1 @('Door no', 'Owner', 'Email')) + (Row 2 @('305A', 'Alpha Owner', 'a@x.test')) + (Row 3 @('305AB', 'Beta Owner', 'b@x.test')) + (Row 4 @('999', 'Gamma Owner', '305a@x.test')))
     Write-Req @{ script = 'xlsx-lookup'; path = $alnum; find = '305A'; keyHeader = 'Door no' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.3: keyHeader with 305A matches that door exactly (not 305AB, not an e-mail)' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -notmatch 'Beta Owner')
+    Check 'xlsx-lookup 0.3.3: keyHeader with 305A matches that door exactly (not 305AB, not an e-mail)' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -notmatch 'Beta Owner' -and $o -notmatch 'Gamma Owner')
     # A column under a group label is never picked by itself, but keyHeader may name it in either form.
     $grp = Join-Path $docs 'Grouped.xlsx'
     # The header row is the widest text row, so it has a third column; the group row above it labels A and B (B runs on into C).
@@ -486,7 +486,7 @@ if ($lm.Success) {
     # Codex #11 r2: a lettered unit WITHOUT keyHeader is still an exact key-column match, never part of an e-mail.
     Write-Req @{ script = 'xlsx-lookup'; path = $alnum; find = '305A' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.3: 305A with no keyHeader matches door 305A only (not 305AB, not the e-mail 305a@)' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -notmatch 'Beta Owner')
+    Check 'xlsx-lookup 0.3.3: 305A with no keyHeader matches door 305A only (not 305AB, not the e-mail 305a@)' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -notmatch 'Beta Owner' -and $o -notmatch 'Gamma Owner')
     # Codex #11 r2: a group label that is a prefix of the header ("Unit" over "Unit no") still makes the column grouped.
     $pre = Join-Path $docs 'Prefix group.xlsx'
     New-Book $pre ((Row 1 @('Unit', 'Owner')) + (Row 2 @('Unit no', 'Name', 'Phone')) + (Row 3 @('41', 'Prefix Owner', '0821')))
