@@ -187,7 +187,8 @@ try {
       if ($allText -and $vals.Count -ge 2 -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
       $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^(?=.*[0-9])[0-9.,-]+$' })
       if ($noNumber -and $vals.Count -ge 2) { $loose += $i; if ($vals.Count -gt $lBest) { $lBest = $vals.Count; $lHi = $i } }
-      if ($noNumber -and $vals.Count -eq 1) { $single += $i }
+      # Any one-cell row, a number too: a label such as a year may be stored or typed as one (Codex r3 on #14).
+      if ($vals.Count -eq 1) { $single += $i }
     }
     $hdrDoubt = ''; $taken = $false
     if ($hi -lt 0 -and $lHi -ge 0) { $hi = $lHi; $taken = $true }
@@ -267,7 +268,7 @@ try {
       # Named by number only, as other possible header rows are; a row already read as a label is on the Layout line.
       $sRows = @($single | Where-Object { $_ -ne $hi -and $labelRows -notcontains [int]$rowNum[$_] } | ForEach-Object { $rowNum[$_] })
       if ($sRows.Count -gt 0) {
-        $sNote = "Row$(if ($sRows.Count -gt 1) { 's' }) $($sRows -join ', ') hold$(if ($sRows.Count -eq 1) { 's' }) one cell of text that was not read as part of the header but may be."
+        $sNote = "Row$(if ($sRows.Count -gt 1) { 's' }) $($sRows -join ', ') hold$(if ($sRows.Count -eq 1) { 's' }) one cell that was not read as part of the header but may be."
         $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $sNote)" } else { "(Header row? $sNote Confirm which row is the header before using a name.)" }
       }
     }
