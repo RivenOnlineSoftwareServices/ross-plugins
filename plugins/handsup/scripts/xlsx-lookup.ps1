@@ -184,13 +184,14 @@ try {
     $hdrDoubt = ''
     if ($hi -lt 0 -and $lHi -ge 0) {
       $hi = $lHi
-      $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$((@($rows[$hi].Keys | Sort-Object) | ForEach-Object { $rows[$hi][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
+      $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$((@($rows[$hi].Keys | Sort-Object) | ForEach-Object { ([string]$rows[$hi][$_]) -replace '\s+', ' ' }) -join ' | ')'. Confirm which row is the header before using a name.)"
     } elseif ($hi -ge 0) {
       $earlier = @($loose | Where-Object { $_ -lt $hi })
-      if ($earlier.Count -eq 0 -and $lHi -gt $hi -and $lBest -gt $best) { $earlier = @($lHi) }
+      # A row below that is at least as wide and has no plain number could also be the header (Gemini on #12).
+      if ($earlier.Count -eq 0) { $earlier = @($loose | Where-Object { $_ -gt $hi -and @($rows[$_].Values).Count -ge $best } | Select-Object -First 1) }
       if ($earlier.Count -gt 0) {
         $eRow = $earlier[0]
-        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but row $($rowNum[$eRow]) could also be the header: '$((@($rows[$eRow].Keys | Sort-Object) | ForEach-Object { $rows[$eRow][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
+        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but row $($rowNum[$eRow]) could also be the header: '$((@($rows[$eRow].Keys | Sort-Object) | ForEach-Object { ([string]$rows[$eRow][$_]) -replace '\s+', ' ' }) -join ' | ')'. Confirm which row is the header before using a name.)"
       }
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
@@ -203,10 +204,10 @@ try {
       $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
       for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = (([string]$labels[$k]) -replace '\s+', ' ').Trim() }; $group[$k] = $current }
     }
-    # ONE label right above the header is a group only over the columns its merged cell spans ("Postal Address"
-    # merged over Unit and Street), never filled on to the right edge. Merged across the whole header it is the
-    # sheet's title. Not merged, it could be either: a keyed result from this sheet says so and asks
-    # (Gemini #11 r3, Codex #12 r1, Gemini #12 r1).
+    # ONE label right above the header is never used as a group: it could be the sheet's title or a group over
+    # some columns, and neither its position nor a merge (made before a column was added, say) settles which.
+    # Unless it is merged across the whole header (a title), the sheet is flagged Title or group? and Claude asks
+    # (Gemini #11 r3, Codex #12 r1, Gemini #12 r1; simplified after Gemini's final pass on #12).
     $oneLabel = ''; $span = $null
     if ($above -and $rows[$hi - 1].Count -eq 1) {
       $bc = [int]@($rows[$hi - 1].Keys)[0]; $br = [string]$rowNum[$hi - 1]
@@ -216,9 +217,7 @@ try {
         if ($ends.Count -eq 2 -and ($ends[0] -replace '[A-Za-z]', '') -eq $br -and ($ends[1] -replace '[A-Za-z]', '') -eq $br -and (Get-ColNumber $ends[0]) -eq $bc) { $span = @($bc, (Get-ColNumber $ends[1])) }
       }
       $hMin = ($header.Keys | Measure-Object -Minimum).Minimum; $hMax = ($header.Keys | Measure-Object -Maximum).Maximum
-      if ($null -ne $span -and $span[1] -gt $span[0]) {
-        if (-not ($span[0] -le $hMin -and $span[1] -ge $hMax)) { for ($k = $span[0]; $k -le $span[1]; $k++) { $group[$k] = $text } }
-      } else { $oneLabel = $text }
+      if (-not ($null -ne $span -and $span[0] -le $hMin -and $span[1] -ge $hMax)) { $oneLabel = $text }
     }
     # A number is matched in the key column only, which must be exactly one column: the named one, or else
     # the ONE of $KeyNames this sheet has. A sheet with two of them (say Erf and Unit) cannot tell which number
@@ -253,7 +252,8 @@ try {
     # Each cell as column=value, the value quoted with any ' doubled, so a moved column or a merged label over
     # other columns changes the line and needs confirming again (Codex #12 r7).
     $colName = { param($n) $t = ''; while ($n -gt 0) { $m = ($n - 1) % 26; $t = [string][char](65 + $m) + $t; $n = [int][math]::Floor(($n - 1) / 26) }; $t }
-    $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { "$(& $colName $_)='" + ([string]$rows[$r][$_]).Replace("'", "''") + "'" }) -join ' ') }
+    # A wrapped cell (Alt+Enter) is shown on one line, its line breaks as spaces, so the line stays one line.
+    $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { "$(& $colName $_)='" + ((([string]$rows[$r][$_]) -replace '\s+', ' ').Replace("'", "''")) + "'" }) -join ' ') }
     if ($hi -lt 0) { [void]$layouts.Add("'$label': no header row found") }
     else {
       $lay = "'$label': header row $($rowNum[$hi]): $(& $cellsOf $hi)"
@@ -280,7 +280,7 @@ try {
       # Never fall back to it silently (an ungrouped column could carry that name elsewhere): name the grouped
       # column it may have meant, so the person can confirm it and the new name is saved (Codex #11 r9).
       if ($KeyHeader) {
-        foreach ($k in @($header.Keys | Where-Object { (& $grouped $_) -and ((& $plain $_) -ieq $KeyHeader -or (& $full $_) -ieq $KeyHeader) })) {
+        foreach ($k in @($header.Keys | Where-Object { (& $grouped $_) -and (((& $plain $_) -replace '\.$', '') -ieq ($KeyHeader -replace '\.$', '') -or ((& $full $_) -replace '\.$', '') -ieq ($KeyHeader -replace '\.$', '')) })) {
           [void]$hints.Add("'$label' has the grouped column '$(& $keyLabel $k)': if that is the one meant, confirm it and search again with keyHeader '$(& $keyLabel $k)', and save that name.")
         }
       }
