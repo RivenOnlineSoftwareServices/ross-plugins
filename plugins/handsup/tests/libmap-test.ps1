@@ -498,7 +498,7 @@ if ($lm.Success) {
     New-Book $ban (('<row r="1">' + (Cell 'C1' 'Postal Address') + '</row>') + (Row 2 @('Owner', 'Email', 'Unit', 'Street')) + (Row 3 @('Banner Alice', 'a@x.test', '305', 'Main'))) -merges @{ 1 = @('C1:D1') }
     Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a "Postal Address" cell merged over Unit and Street groups them: 305 is not found, and the sheet is named as not searched with that column' ($script:lastExit -eq 0 -and $o -notmatch 'Banner Alice' -and $o -match "Not searched \(no key column\): 'Sheet1' \(its columns: Owner, Email, Postal Address Unit")
+    Check 'xlsx-lookup 0.3.4: a "Postal Address" cell merged over Unit and Street groups them: 305 is not found, and the sheet is named as not searched with that column' ($script:lastExit -eq 0 -and $o -notmatch 'Banner Alice' -and $o -match "Not searched \(no key column\): 'Sheet1' \(its columns: Owner, Email, Postal Address Unit, Postal Address Street\)")
     Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305'; keyHeader = 'Postal Address Unit' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.4: keyHeader "Postal Address Unit" finds the row under the merged banner' ($script:lastExit -eq 0 -and $o -match 'Banner Alice' -and $o -match "matched in column 'Postal Address Unit'")
@@ -513,7 +513,7 @@ if ($lm.Success) {
     New-Book $unm (('<row r="1">' + (Cell 'C1' 'Postal Address') + '</row>') + (Row 2 @('Owner', 'Email', 'Unit', 'Street')) + (Row 3 @('Loose Alice', 'a@x.test', '305', 'Main')))
     Write-Req @{ script = 'xlsx-lookup'; path = $unm; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: an unmerged one-cell banner is flagged Title or group? on the matched row' ($script:lastExit -eq 0 -and $o -match "Title or group\? The row above the header holds only 'Postal Address'")
+    Check 'xlsx-lookup 0.3.4: an unmerged one-cell banner is flagged Title or group? on the matched row' ($script:lastExit -eq 0 -and $o -match 'Loose Alice' -and $o -match "Title or group\? The row above the header holds only 'Postal Address'")
     # A one-cell title merged across the whole header is the title: no group, no flag.
     $mt = Join-Path $docs 'Merged title.xlsx'
     New-Book $mt ((Row 1 @('Owners list')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Merged Title Owner'))) -merges @{ 1 = @('A1:B1') }
@@ -550,6 +550,24 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $dbl; find = '305' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.4: a sheet whose header is in doubt is named in a Check sheet line even when only another sheet matched' ($script:lastExit -eq 0 -and $o -match 'Seen Dan' -and $o -match "Check sheet 'Sheet1': \(Header row\? Row 2 was taken as the header")
+    # Gemini #12 final: every searched sheet prints the layout it was read with, so the person confirms it.
+    Write-Req @{ script = 'xlsx-lookup'; path = $dbl; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: each searched sheet prints a Layout line with its header row number and text' ($o -match "Layout 'Sheet1': header row 2: 'Ann \| Smith \| Yes \| No'" -and $o -match "Layout 'Sheet2': header row 1: 'Unit \| Owner'")
+    Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: the Layout line names a merged label as a group' ($o -match "Layout 'Sheet1': header row 2: 'Owner \| Email \| Unit \| Street'; row 1 holds only 'Postal Address' \(merged over some columns: a group\)")
+    # Gemini #12 final P1: a group row above a wider code-like header wins as the header, so the wider row below is
+    # named as possibly the header, and the Layout line shows the group row was taken.
+    $gch = Join-Path $docs 'Group over code header.xlsx'
+    New-Book $gch ((('<row r="1">' + (Cell 'A1' 'Unit') + (Cell 'C1' 'Owner') + '</row>')) + (Row 2 @('Erf', 'Unit', 'Name', '2FA')) + (Row 3 @('305', '12', 'Erf Alice', 'Y')) + (Row 4 @('12', '305', 'Unit Bob', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $gch; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a wider possible header below the chosen one is flagged, and the Layout shows the row taken' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header: 'Erf \| Unit \| Name \| 2FA'" -and $o -match "Layout 'Sheet1': header row 1: 'Unit \| Owner'")
+    # Gemini #12 final P2: an unmerged label above the header is flagged on a surname search too.
+    Write-Req @{ script = 'xlsx-lookup'; path = $unm; find = 'Loose' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a surname search also flags an unmerged one-cell label (Title or group?)' ($script:lastExit -eq 0 -and $o -match 'Loose Alice' -and $o -match "Check sheet 'Sheet1': \(Title or group\?")
     # Codex #12 r3: a one-cell title is never the header, so a code-like real header below it is flagged, not lost.
     $t2fa = Join-Path $docs 'Title over code header.xlsx'
     New-Book $t2fa ((Row 1 @('Owners list')) + (Row 2 @('Unit', 'Owner', '2FA')) + (Row 3 @('305', 'Coded Alice', 'Y')))
@@ -562,7 +580,7 @@ if ($lm.Success) {
     New-Book $tfa ((Row 1 @('Unit', 'Owner', '2FA')) + (Row 2 @('Ann', 'Smith', 'Yes', 'No')) + (Row 3 @('305', 'Carl Owner', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $tfa; find = 'Carl' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: when a row above the chosen header could be the header, the result says Header row? and names it' ($script:lastExit -eq 0 -and $o -match 'Carl Owner' -and $o -match "Header row\? Row 2 was taken as the header, but row 1 above it could be the header: 'Unit \| Owner \| 2FA'")
+    Check 'xlsx-lookup 0.3.4: when a row above the chosen header could be the header, the result says Header row? and names it' ($script:lastExit -eq 0 -and $o -match 'Carl Owner' -and $o -match "Header row\? Row 2 was taken as the header, but row 1 could also be the header: 'Unit \| Owner \| 2FA'")
     $tit = Join-Path $docs 'Titled.xlsx'
     New-Book $tit ((Row 1 @('Owners list')) + (Row 2 @('Owner', 'Email', 'Unit')) + (Row 3 @('Titled Bob', 'b@x.test', '305')))
     Write-Req @{ script = 'xlsx-lookup'; path = $tit; find = '305' }
@@ -573,7 +591,7 @@ if ($lm.Success) {
     New-Book $lgr ((Row 1 @('Postal Address')) + (Row 2 @('Unit', 'Street', 'Owner')) + (Row 3 @('305', 'Main', 'Postal Carol')))
     Write-Req @{ script = 'xlsx-lookup'; path = $lgr; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a left-edge one-cell label over Unit is flagged Title or group? with the matched row' ($script:lastExit -eq 0 -and $o -match "Title or group\? The row above the header holds only 'Postal Address'" -and $o -match 'confirm before using a name')
+    Check 'xlsx-lookup 0.3.4: a left-edge one-cell label over Unit is flagged Title or group? with the matched row' ($script:lastExit -eq 0 -and $o -match 'Postal Carol' -and $o -match "Title or group\? The row above the header holds only 'Postal Address'" -and $o -match 'confirm before using a name')
     # A one-cell label with a blank row between it and the header is a title: no flag.
     $gap = Join-Path $docs 'Title gap.xlsx'
     New-Book $gap ((Row 1 @('Owners list')) + (Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Gap Owner')))

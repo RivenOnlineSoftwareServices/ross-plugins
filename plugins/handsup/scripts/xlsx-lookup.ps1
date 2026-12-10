@@ -134,6 +134,10 @@ try {
   # Doubts about a sheet's header row or the label above it, for EVERY sheet searched, with or without a match:
   # a doubtful header can hide a row as easily as it can mislabel one (Codex #12 r3).
   $doubts = New-Object System.Collections.ArrayList
+  # The layout each searched sheet was read with: its header row (number and text) and any group row or single
+  # label above it. No rule picks the header right every time, so Claude has the person confirm this exact line
+  # once per register and sheet, and again whenever it changes (Gemini #12 final pass).
+  $layouts = New-Object System.Collections.ArrayList
   foreach ($sheet in $wb.SelectNodes('/s:workbook/s:sheets/s:sheet', $wns)) {
     $rid = $sheet.GetAttribute('id', $R)
     # A hidden sheet is often an old list: it is searched, but marked so a former owner is not taken as current.
@@ -183,9 +187,10 @@ try {
       $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$((@($rows[$hi].Keys | Sort-Object) | ForEach-Object { $rows[$hi][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
     } elseif ($hi -ge 0) {
       $earlier = @($loose | Where-Object { $_ -lt $hi })
+      if ($earlier.Count -eq 0 -and $lHi -gt $hi -and $lBest -gt $best) { $earlier = @($lHi) }
       if ($earlier.Count -gt 0) {
         $eRow = $earlier[0]
-        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but row $($rowNum[$eRow]) above it could be the header: '$((@($rows[$eRow].Keys | Sort-Object) | ForEach-Object { $rows[$eRow][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
+        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but row $($rowNum[$eRow]) could also be the header: '$((@($rows[$eRow].Keys | Sort-Object) | ForEach-Object { $rows[$eRow][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
       }
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
@@ -245,7 +250,15 @@ try {
     # With keyHeader, ANY search (a number, or a unit like 305A) is an exact match in that one column only.
     $keyed = $isNumber -or [bool]$KeyHeader
     if ($hdrDoubt) { [void]$doubts.Add("'$label': $hdrDoubt") }
-    if ($keyed -and $oneLabel) { [void]$doubts.Add("'$label': (Title or group? The row above the header holds only '$oneLabel'. If it labels only some columns, the number's column may belong to it: confirm before using a name.)") }
+    if ($oneLabel) { [void]$doubts.Add("'$label': (Title or group? The row above the header holds only '$oneLabel'. If it labels only some columns, a column under it may belong to it: confirm before using a name.)") }
+    $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { $rows[$r][$_] }) -join ' | ') }
+    if ($hi -lt 0) { [void]$layouts.Add("'$label': no header row found") }
+    else {
+      $lay = "'$label': header row $($rowNum[$hi]): '$(& $cellsOf $hi)'"
+      if ($above -and $rows[$hi - 1].Count -ge 2) { $lay += "; group row $($rowNum[$hi - 1]): '$(& $cellsOf ($hi - 1))'" }
+      elseif ($above -and $rows[$hi - 1].Count -eq 1) { $lay += "; row $($rowNum[$hi - 1]) holds only '$(& $cellsOf ($hi - 1))'$(if ($oneLabel) { '' } elseif ($group.Count -gt 0) { ' (merged over some columns: a group)' } else { ' (merged across the header: a title)' })" }
+      [void]$layouts.Add($lay)
+    }
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
     if ($keyed -and $keyCols.Count -eq 0) {
       # Name the sheet's columns too, so the person can say which one holds the number (Gemini #11 r3).
@@ -295,6 +308,7 @@ try {
   if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $($skipped -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
   foreach ($h in $hints) { Write-Output "Not the same name: $h" }
   foreach ($dbt in $doubts) { Write-Output "Check sheet $dbt" }
+  foreach ($lay in $layouts) { Write-Output "Layout $lay" }
   if ($unreadable.Count -gt 0) { Write-Output "Could not read: $(($unreadable | ForEach-Object { "'$_'" }) -join ', '). These sheets were not searched, so the result above may be incomplete." }
   if ($printed -eq 0) {
     if ($KeyHeader) { Write-Output "No row has $KeyHeader '$Find' (only sheets with exactly one '$KeyHeader' column are searched)." }
