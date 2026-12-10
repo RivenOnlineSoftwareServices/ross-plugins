@@ -682,6 +682,19 @@ if ($lm.Success) {
     New-Book $y5 ((Row 1 @('Unit', 'Owner', 'Email', 'Owner', 'Email')) + (('<row r="2">' + (Cell 'B2' '2024') + (Cell 'D2' '2025') + '</row>')) + (Row 3 @('305', 'Yu Bob', 'b@x.test', 'Yu Alice', 'a@x.test')))
     Write-Req @{ script = 'xlsx-lookup'; path = $y5; find = 'Yu Bob' }; $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.6: a row of unmerged years just below the header is named (every row below it is)' ((Named $o 2) -and (Named $o 3) -and $o -notmatch '2024')
+    # Gemini finder on #14 aa9a5c0f.
+    $z1 = Join-Path $docs 'Group row not repeated.xlsx'
+    New-Book $z1 ((('<row r="1">' + (Cell 'B1' 'Owner') + (Cell 'D1' 'Tenant') + '</row>')) + (Row 2 @('Unit', 'Name', 'Email', 'Name', 'Email')) + (Row 3 @('305', 'Gr Bob', 'b@x.test', 'Gr Alice', 'a@x.test'))) -merges @{ 1 = @('B1:C1', 'D1:E1') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $z1; find = 'Gr Bob' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: CONTROL: a group row read as labels is on the Layout line and asked about as a possible header, not as an unread row' ($o -match "group row 1: B='Owner' D='Tenant'" -and $o -match 'row 1 could also be the header' -and -not (Named $o 1))
+    $z2 = Join-Path $docs 'Header on row 10.xlsx'
+    New-Book $z2 ((Row 1 @('Sunset Register')) + (Row 10 @('Unit', 'Owner', 'Email', 'Alt Owner', 'Email')) + (('<row r="11">' + (Cell 'B11' 'Former') + (Cell 'D11' 'Current') + '</row>')) + (Row 12 @('305', 'Ten Bob', 'b@x.test', 'Ten Alice', 'a@x.test')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $z2; find = 'Ten Bob' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: the first row after a header on the 10th row is named and fingerprinted' ((Named $o 11) -and $o -match 'top rows 1-11 fingerprint')
+    $z3 = Join-Path $docs 'Partly read row above.xlsx'
+    New-Book $z3 ((('<row r="1">' + (Cell 'A1' 'Postal Address') + (Cell 'C1' '2024') + '</row>')) + (('<row r="2">' + (Cell 'C2' 'Owner') + '</row>')) + (Row 3 @('Unit', 'Street', 'Name', 'Email')) + (Row 4 @('305', 'Main', 'Pr Alice', 'a@x.test'))) -merges @{ 1 = @('A1:B2', 'C2:D2') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $z3; find = 'Pr Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a row above the header with one cell read as a label and one not is named' ((Named $o 1) -and $o -notmatch '2024')
     $y3 = Join-Path $docs 'Merged down label only.xlsx'
     New-Book $y3 ((('<row r="1">' + (Cell 'A1' 'Register') + '</row>')) + (Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Md Carol'))) -merges @{ 1 = @('A1:A2') }
     Write-Req @{ script = 'xlsx-lookup'; path = $y3; find = 'Md Carol' }; $o = Run-Command $lookup 'powershell'

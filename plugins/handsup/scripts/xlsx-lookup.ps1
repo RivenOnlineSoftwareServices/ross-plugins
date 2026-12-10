@@ -191,24 +191,10 @@ try {
     }
     $hdrDoubt = ''; $taken = $false
     if ($hi -lt 0 -and $lHi -ge 0) { $hi = $lHi; $taken = $true }
-    $rowText = { param($r) (@($rows[$r].Keys | Sort-Object) | ForEach-Object { ([string]$rows[$r][$_]) -replace '\s+', ' ' }) -join ' | ' }
-    if ($hi -lt 0) {
-      $hdrDoubt = "(Header row? No header row was found; the rows were read without column names. Confirm the layout before using a name.)"
-    } else {
-      # EVERY other row in the first 10 that could be the header (2+ cells, no plain number) is named, above or
-      # below the one taken, wherever the data seems to start: no rule tells a header from a row of text, so none is
-      # guessed (Gemini and Codex on #12; Codex #13 r1, r5, r6; Gemini final pass on #13). It may over-ask; the
-      # person confirms once per fingerprint.
-      $others = @($loose | Where-Object { $_ -ne $hi })
-      # Named by number only, never quoted: a resident's row may be among them, and the fingerprint already changes
-      # if any of them does (Codex #13 r6).
-      $parts = @(foreach ($eRow in $others) { "row $($rowNum[$eRow]) could also be the header" })
-      if ($taken) {
-        $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$(& $rowText $hi)'$(if ($parts.Count -gt 0) { '; ' + ($parts -join '; ') }). Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)"
-      } elseif ($parts.Count -gt 0) {
-        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but $($parts -join '; '). Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)"
-      }
-    }
+    # The window: the first 10 sheet rows from the first used one, and always the first row after the header, even
+    # past the tenth (a sub-header there is named and fingerprinted like any other row; Gemini finder on #14 aa9a5c0f).
+    $winEnd = [int]$rowNum[0] + 9
+    if ($hi -ge 0 -and $hi + 1 -lt $rows.Count -and [int]$rowNum[$hi + 1] -gt $winEnd) { $winEnd = [int]$rowNum[$hi + 1]; $winRows += ($hi + 1) }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
     # A group row just above the header (e.g. Resident | Co-Resident | Contractor) names the columns under it,
     # so repeated headers read as "Resident Email", "Co-Resident Email". Used if it has 2+ labels; one label, see below.
@@ -234,6 +220,26 @@ try {
           $ti = $rowNum.IndexOf($m.R1)
           if ($ti -ge 0 -and $rows[$ti].ContainsKey($m.C1)) { if (-not $labels.ContainsKey($m.C1)) { $labels[$m.C1] = $rows[$ti][$m.C1]; $labelCells["$($m.R1),$($m.C1)"] = $true }; $mEnd[$m.C1] = $m.C2 }
         }
+      }
+    }
+    $rowText = { param($r) (@($rows[$r].Keys | Sort-Object) | ForEach-Object { ([string]$rows[$r][$_]) -replace '\s+', ' ' }) -join ' | ' }
+    if ($hi -lt 0) {
+      $hdrDoubt = "(Header row? No header row was found; the rows were read without column names. Confirm the layout before using a name.)"
+    } else {
+      # EVERY other row in the first 10 that could be the header (2+ cells, no plain number) is named, above or
+      # below the one taken, wherever the data seems to start: no rule tells a header from a row of text, so none is
+      # guessed (Gemini and Codex on #12; Codex #13 r1, r5, r6; Gemini final pass on #13). It may over-ask; the
+      # person confirms once per fingerprint.
+      # A row read as labels above the header is still named here: it may be the real header (tests 0.3.4), so it is
+      # asked about twice rather than not at all (Gemini finder on #14 aa9a5c0f, answered by design).
+      $others = @($loose | Where-Object { $_ -ne $hi })
+      # Named by number only, never quoted: a resident's row may be among them, and the fingerprint already changes
+      # if any of them does (Codex #13 r6).
+      $parts = @(foreach ($eRow in $others) { "row $($rowNum[$eRow]) could also be the header" })
+      if ($taken) {
+        $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$(& $rowText $hi)'$(if ($parts.Count -gt 0) { '; ' + ($parts -join '; ') }). Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)"
+      } elseif ($parts.Count -gt 0) {
+        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but $($parts -join '; '). Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)"
       }
     }
     $above = $labels.Count -gt 0
@@ -320,12 +326,12 @@ try {
     # spacing is collapsed only for display.
     if ($rows.Count -gt 0) {
       $win = New-Object System.Text.StringBuilder
-      for ($w = 0; $w -lt $rows.Count -and $rowNum[$w] -lt $rowNum[0] + 10; $w++) {
+      for ($w = 0; $w -lt $rows.Count -and $rowNum[$w] -le $winEnd; $w++) {
         [void]$win.Append("r$($rowNum[$w]);")
         foreach ($k in @($rows[$w].Keys | Sort-Object)) { $v = [string]$rows[$w][$k]; [void]$win.Append("c$k,$($v.Length):$v;") }
       }
       # Merged ranges touching the window count too, so a changed merge there changes the line on any sheet.
-      $wTop = [int]$rowNum[0]; $wBot = $wTop + 9
+      $wTop = [int]$rowNum[0]; $wBot = $winEnd
       foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
         $ref = [string]$mc.GetAttribute('ref'); $ends = $ref.Split(':')
         $s1 = $ends[0] -replace '[^0-9]', ''; $s2 = $ends[$ends.Count - 1] -replace '[^0-9]', ''
@@ -342,7 +348,7 @@ try {
       if ($rows.Count -eq 0) { return '' }
       $sha = [System.Security.Cryptography.SHA256]::Create()
       try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win.ToString() + "`n" + $body + "`n" + $hdrDoubt + "`n" + $titleDoubt + "`n" + $colMap)) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
-      "; top rows $($rowNum[0])-$([int]$rowNum[0] + 9) fingerprint $fp"
+      "; top rows $($rowNum[0])-$winEnd fingerprint $fp"
     }
     if ($hi -lt 0) { $nh = "'$label': no header row found"; [void]$layouts.Add($nh + (& $fpFor $nh)) }
     else {
