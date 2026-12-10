@@ -32,7 +32,7 @@
   Per sheet with matches: "Sheet: <name>", the header row, then each matching row as "Header: value" pairs.
 #>
 $Path = ''; $Find = ''; $KeyHeader = ''; $Max = 10
-$KeyNames = @('Erf', 'Unit', 'Unit no', 'Door', 'Door no', 'Section', 'Section no', 'Stand')
+$KeyNames = @('Erf', 'Erf no', 'Unit', 'Unit no', 'Door', 'Door no', 'Section', 'Section no', 'Stand', 'Stand no')
 $ErrorActionPreference = 'Stop'
 # The command line carries no inputs (text typed into a command can break out of
 # its quotes): with no parameters the inputs come from the request file Claude
@@ -50,7 +50,8 @@ if ($true) {
     if ($d.keyHeader -isnot [string]) { Stop-Request 'keyHeader must be text' }
     $kh = [string]$d.keyHeader
     if ($kh.Length -gt 50 -or $kh -match '[\x00-\x1F\x7F-\x9F]') { Stop-Request 'keyHeader must be up to 50 characters with no control characters' }
-    $KeyHeader = $kh.Trim()
+    # Inner runs of spaces count as one, as in the headers ("Door  no" is "Door no").
+    $KeyHeader = ($kh -replace '\s+', ' ').Trim()
     if (-not $KeyHeader) { Stop-Request 'keyHeader must not be blank' }
   }
   if ($d.PSObject.Properties.Name -contains 'max') {
@@ -130,6 +131,13 @@ try {
   # Sheets that could not be opened are named in the output, never dropped silently (Gemini #11 r2).
   $unreadable = New-Object System.Collections.ArrayList
   $hints = New-Object System.Collections.ArrayList
+  # Doubts about a sheet's header row or the label above it, for EVERY sheet searched, with or without a match:
+  # a doubtful header can hide a row as easily as it can mislabel one (Codex #12 r3).
+  $doubts = New-Object System.Collections.ArrayList
+  # The layout each searched sheet was read with: its header row (number and text) and any group row or single
+  # label above it. No rule picks the header right every time, so Claude has the person confirm this exact line
+  # once per register and sheet, and again whenever it changes (Gemini #12 final pass).
+  $layouts = New-Object System.Collections.ArrayList
   foreach ($sheet in $wb.SelectNodes('/s:workbook/s:sheets/s:sheet', $wns)) {
     $rid = $sheet.GetAttribute('id', $R)
     # A hidden sheet is often an old list: it is searched, but marked so a former owner is not taken as current.
@@ -160,20 +168,57 @@ try {
     if ($rows.Count -eq 0) { continue }
     # The header is the widest all-text row among the first 10 sheet rows from the first used row
     # (registers often start with a title row). Blank rows count, as in Excel's UsedRange.
-    $hi = -1; $best = 0
+    # A cell holding a number, a code with digits (305A, G05, 1st, 2FA) or an email looks like data (Gemini #11 r4,
+    # Codex #12 r1). No rule can always tell a header from a row of text, so the choice is checked: if a row above
+    # the chosen header could also be the header (2+ cells, no plain number), or no row clearly is one, the result
+    # says so and Claude asks which row is the header (Codex #12 r2).
+    $hi = -1; $best = 0; $loose = @(); $lBest = 0; $lHi = -1
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
-      $allText = -not ($vals | Where-Object { ([string]$_).Trim() -match '^[0-9.,-]+$' })
-      if ($allText -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
+      $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^[0-9.,-]+$' -or $cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
+      # A header has 2+ cells, so a one-cell title above a code-like header never wins (Codex #12 r3).
+      if ($allText -and $vals.Count -ge 2 -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
+      $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^[0-9.,-]+$' })
+      if ($noNumber -and $vals.Count -ge 2) { $loose += $i; if ($vals.Count -gt $lBest) { $lBest = $vals.Count; $lHi = $i } }
+    }
+    $hdrDoubt = ''
+    if ($hi -lt 0 -and $lHi -ge 0) {
+      $hi = $lHi
+      $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$((@($rows[$hi].Keys | Sort-Object) | ForEach-Object { $rows[$hi][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
+    } elseif ($hi -ge 0) {
+      $earlier = @($loose | Where-Object { $_ -lt $hi })
+      if ($earlier.Count -eq 0 -and $lHi -gt $hi -and $lBest -gt $best) { $earlier = @($lHi) }
+      if ($earlier.Count -gt 0) {
+        $eRow = $earlier[0]
+        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but row $($rowNum[$eRow]) could also be the header: '$((@($rows[$eRow].Keys | Sort-Object) | ForEach-Object { $rows[$eRow][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
+      }
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
     # A group row just above the header (e.g. Resident | Co-Resident | Contractor) names the columns under it,
-    # so repeated headers read as "Resident Email", "Co-Resident Email". Used only if it has 2+ labels.
+    # so repeated headers read as "Resident Email", "Co-Resident Email". Used if it has 2+ labels; one label, see below.
     $group = @{}
-    if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $rowNum[$hi] - 1 -and $rows[$hi - 1].Count -ge 2) {
+    $above = $hi -ge 1 -and $rowNum[$hi - 1] -eq $rowNum[$hi] - 1
+    if ($above -and $rows[$hi - 1].Count -ge 2) {
       $labels = $rows[$hi - 1]; $current = ''
       $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
       for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = (([string]$labels[$k]) -replace '\s+', ' ').Trim() }; $group[$k] = $current }
+    }
+    # ONE label right above the header is a group only over the columns its merged cell spans ("Postal Address"
+    # merged over Unit and Street), never filled on to the right edge. Merged across the whole header it is the
+    # sheet's title. Not merged, it could be either: a keyed result from this sheet says so and asks
+    # (Gemini #11 r3, Codex #12 r1, Gemini #12 r1).
+    $oneLabel = ''; $span = $null
+    if ($above -and $rows[$hi - 1].Count -eq 1) {
+      $bc = [int]@($rows[$hi - 1].Keys)[0]; $br = [string]$rowNum[$hi - 1]
+      $text = (([string]@($rows[$hi - 1].Values)[0]) -replace '\s+', ' ').Trim()
+      foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
+        $ends = ([string]$mc.GetAttribute('ref')).Split(':')
+        if ($ends.Count -eq 2 -and ($ends[0] -replace '[A-Za-z]', '') -eq $br -and ($ends[1] -replace '[A-Za-z]', '') -eq $br -and (Get-ColNumber $ends[0]) -eq $bc) { $span = @($bc, (Get-ColNumber $ends[1])) }
+      }
+      $hMin = ($header.Keys | Measure-Object -Minimum).Minimum; $hMax = ($header.Keys | Measure-Object -Maximum).Maximum
+      if ($null -ne $span -and $span[1] -gt $span[0]) {
+        if (-not ($span[0] -le $hMin -and $span[1] -ge $hMax)) { for ($k = $span[0]; $k -le $span[1]; $k++) { $group[$k] = $text } }
+      } else { $oneLabel = $text }
     }
     # A number is matched in the key column only, which must be exactly one column: the named one, or else
     # the ONE of $KeyNames this sheet has. A sheet with two of them (say Erf and Unit) cannot tell which number
@@ -192,18 +237,45 @@ try {
     $keyLabel = { param($k) $h = & $plain $k; if (& $grouped $k) { "$($group[$k]) $h" } else { $h } }
     $keyCols = @(); $keyName = ''
     if ($KeyHeader) {
-      $keyCols = @($header.Keys | Where-Object { (& $keyLabel $_) -ieq $KeyHeader }); $keyName = $KeyHeader
+      # A trailing full stop is ignored on both sides, as for the automatic key names ("Erf no" finds "Erf No.").
+      $keyCols = @($header.Keys | Where-Object { ((& $keyLabel $_) -replace '\.$', '') -ieq ($KeyHeader -replace '\.$', '') }); $keyName = $KeyHeader
     } else {
-      $auto = { param($kn) @($header.Keys | Where-Object { -not (& $grouped $_) -and (& $plain $_) -ieq $kn }) }
+      # A trailing full stop is ignored, so "Unit No." is "Unit no" (Gemini #11 r4).
+      $auto = { param($kn) @($header.Keys | Where-Object { -not (& $grouped $_) -and ((& $plain $_) -replace '\.$', '') -ieq $kn }) }
       $found = @($KeyNames | Where-Object { (& $auto $_).Count -gt 0 })
-      if ($found.Count -gt 1 -and $isNumber) { throw "Sheet '$($sheet.GetAttribute('name'))' has more than one number column ($($found -join ', ')), so '$Find' could be any of them. Ask which is meant and search again with keyHeader." }
+      if ($found.Count -gt 1 -and $isNumber) { throw "Sheet '$($sheet.GetAttribute('name'))' has more than one number column ($(($found | ForEach-Object { & $auto $_ } | ForEach-Object { & $keyLabel $_ }) -join ', ')), so '$Find' could be any of them. Ask which is meant and search again with keyHeader." }
       if ($found.Count -ge 1) { $keyName = $found[0]; $keyCols = & $auto $keyName }
     }
     # With keyHeader, ANY search (a number, or a unit like 305A) is an exact match in that one column only.
     $keyed = $isNumber -or [bool]$KeyHeader
+    if ($hdrDoubt) { [void]$doubts.Add("'$label': $hdrDoubt") }
+    if ($oneLabel) { [void]$doubts.Add("'$label': (Title or group? The row above the header holds only '$oneLabel'. If it labels only some columns, a column under it may belong to it: confirm before using a name.)") }
+    # Each cell as column=value, the value quoted with any ' doubled, so a moved column or a merged label over
+    # other columns changes the line and needs confirming again (Codex #12 r7).
+    $colName = { param($n) $t = ''; while ($n -gt 0) { $m = ($n - 1) % 26; $t = [string][char](65 + $m) + $t; $n = [int][math]::Floor(($n - 1) / 26) }; $t }
+    $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { "$(& $colName $_)='" + ([string]$rows[$r][$_]).Replace("'", "''") + "'" }) -join ' ') }
+    if ($hi -lt 0) { [void]$layouts.Add("'$label': no header row found") }
+    else {
+      $lay = "'$label': header row $($rowNum[$hi]): $(& $cellsOf $hi)"
+      if ($above -and $rows[$hi - 1].Count -ge 2) { $lay += "; group row $($rowNum[$hi - 1]): $(& $cellsOf ($hi - 1))" }
+      elseif ($above -and $rows[$hi - 1].Count -eq 1) { $lay += "; row $($rowNum[$hi - 1]) holds only $(& $cellsOf ($hi - 1))" }
+      # Every merged range that touches the header row or the row above it, exactly as the file has it (across,
+      # down or both), so a changed merge changes the line (Codex #12 r8).
+      # By worksheet row: the header's own row and the one directly above it, blank or not (Codex #12 r9).
+      $bot = [int]$rowNum[$hi]; $top = $bot - 1
+      $mrefs = @(foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
+        $ref = [string]$mc.GetAttribute('ref'); $ends = $ref.Split(':')
+        $r1 = [int]($ends[0] -replace '[A-Za-z]', ''); $r2 = [int]($ends[$ends.Count - 1] -replace '[A-Za-z]', '')
+        if ([math]::Min($r1, $r2) -le $bot -and [math]::Max($r1, $r2) -ge $top) { $ref.ToUpper() }
+      })
+      $lay += "; merged cells: $(if ($mrefs.Count -gt 0) { $mrefs -join ', ' } else { 'none' })"
+      [void]$layouts.Add($lay)
+    }
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
     if ($keyed -and $keyCols.Count -eq 0) {
-      [void]$skipped.Add($label)
+      # Name the sheet's columns too, so the person can say which one holds the number (Gemini #11 r3).
+      $cols = @($header.Keys | Sort-Object | Select-Object -First 8 | ForEach-Object { & $keyLabel $_ })
+      [void]$skipped.Add("'$label' (its columns: $($cols -join ', ')$(if ($header.Count -gt 8) { ', ...' }))")
       # A keyHeader saved under the older naming ("Unit no" for "Unit no" under the group "Unit") no longer matches.
       # Never fall back to it silently (an ungrouped column could carry that name elsewhere): name the grouped
       # column it may have meant, so the person can confirm it and the new name is saved (Codex #11 r9).
@@ -234,8 +306,9 @@ try {
         if ($keyed) { [void]$out.Add("(matched in column '$(& $keyLabel $keyCols[0])')") }
       }
       $pairs = foreach ($k in ($cells.Keys | Sort-Object)) {
-        $h = if ($header.ContainsKey($k)) { & $plain $k } else { "Column $k" }
-        if ($group.ContainsKey($k) -and $group[$k] -and -not $h.StartsWith($group[$k], [System.StringComparison]::OrdinalIgnoreCase)) { $h = "$($group[$k]) $h" }
+        # Row labels use the same names as keyHeader and the matched-column line, so a grouped column always
+        # shows its group ("Unit Unit: 305" next to an ungrouped "Unit: 12") (Gemini #11 r4).
+        $h = if ($header.ContainsKey($k)) { & $keyLabel $k } elseif (& $grouped $k) { "$($group[$k]) Column $k" } else { "Column $k" }
         "${h}: $($cells[$k])"
       }
       [void]$out.Add('- ' + ($pairs -join ' | '))
@@ -243,9 +316,11 @@ try {
     }
   }
   $out | ForEach-Object { Write-Output $_ }
-  if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown. Search for something more specific before relying on this list.)" }
-  if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $(($skipped | ForEach-Object { "'$_'" }) -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
+  if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown, and later rows and sheets were not read. Do not pick a person from this list: search again with a higher max, up to 50, or ask.)" }
+  if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $($skipped -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
   foreach ($h in $hints) { Write-Output "Not the same name: $h" }
+  foreach ($dbt in $doubts) { Write-Output "Check sheet $dbt" }
+  foreach ($lay in $layouts) { Write-Output "Layout $lay" }
   if ($unreadable.Count -gt 0) { Write-Output "Could not read: $(($unreadable | ForEach-Object { "'$_'" }) -join ', '). These sheets were not searched, so the result above may be incomplete." }
   if ($printed -eq 0) {
     if ($KeyHeader) { Write-Output "No row has $KeyHeader '$Find' (only sheets with exactly one '$KeyHeader' column are searched)." }
