@@ -131,6 +131,9 @@ try {
   # Sheets that could not be opened are named in the output, never dropped silently (Gemini #11 r2).
   $unreadable = New-Object System.Collections.ArrayList
   $hints = New-Object System.Collections.ArrayList
+  # Doubts about a sheet's header row or the label above it, for EVERY sheet searched, with or without a match:
+  # a doubtful header can hide a row as easily as it can mislabel one (Codex #12 r3).
+  $doubts = New-Object System.Collections.ArrayList
   foreach ($sheet in $wb.SelectNodes('/s:workbook/s:sheets/s:sheet', $wns)) {
     $rid = $sheet.GetAttribute('id', $R)
     # A hidden sheet is often an old list: it is searched, but marked so a former owner is not taken as current.
@@ -169,7 +172,8 @@ try {
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
       $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^[0-9.,-]+$' -or $cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
-      if ($allText -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
+      # A header has 2+ cells, so a one-cell title above a code-like header never wins (Codex #12 r3).
+      if ($allText -and $vals.Count -ge 2 -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
       $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^[0-9.,-]+$' })
       if ($noNumber -and $vals.Count -ge 2) { $loose += $i; if ($vals.Count -gt $lBest) { $lBest = $vals.Count; $lHi = $i } }
     }
@@ -240,6 +244,8 @@ try {
     }
     # With keyHeader, ANY search (a number, or a unit like 305A) is an exact match in that one column only.
     $keyed = $isNumber -or [bool]$KeyHeader
+    if ($hdrDoubt) { [void]$doubts.Add("'$label': $hdrDoubt") }
+    if ($keyed -and $oneLabel) { [void]$doubts.Add("'$label': (Title or group? The row above the header holds only '$oneLabel'. If it labels only some columns, the number's column may belong to it: confirm before using a name.)") }
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
     if ($keyed -and $keyCols.Count -eq 0) {
       # Name the sheet's columns too, so the person can say which one holds the number (Gemini #11 r3).
@@ -273,8 +279,6 @@ try {
         [void]$out.Add("Sheet: $label"); $shown = $true
         # Says which column the number was matched in, so it can be checked against the kind of number asked for.
         if ($keyed) { [void]$out.Add("(matched in column '$(& $keyLabel $keyCols[0])')") }
-        if ($hdrDoubt) { [void]$out.Add($hdrDoubt) }
-        if ($keyed -and $oneLabel) { [void]$out.Add("(Title or group? The row above the header holds only '$oneLabel'. If it labels only some columns, the matched column may belong to it: confirm before using a name.)") }
       }
       $pairs = foreach ($k in ($cells.Keys | Sort-Object)) {
         # Row labels use the same names as keyHeader and the matched-column line, so a grouped column always
@@ -290,6 +294,7 @@ try {
   if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown, and later rows and sheets were not read. Do not pick a person from this list: search again with a higher max, up to 50, or ask.)" }
   if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $($skipped -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
   foreach ($h in $hints) { Write-Output "Not the same name: $h" }
+  foreach ($dbt in $doubts) { Write-Output "Check sheet $dbt" }
   if ($unreadable.Count -gt 0) { Write-Output "Could not read: $(($unreadable | ForEach-Object { "'$_'" }) -join ', '). These sheets were not searched, so the result above may be incomplete." }
   if ($printed -eq 0) {
     if ($KeyHeader) { Write-Output "No row has $KeyHeader '$Find' (only sheets with exactly one '$KeyHeader' column are searched)." }

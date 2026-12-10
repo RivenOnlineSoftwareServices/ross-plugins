@@ -541,6 +541,21 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $ordd; find = '305' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.4: a wider row of ordinals is not the header, so 305 (an Owner value) is not taken as a unit' ($script:lastExit -eq 0 -and $o -notmatch 'Ord Bob')
+    Write-Req @{ script = 'xlsx-lookup'; path = $ordd; find = '1st' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: on the same sheet the real header is used: unit 1st finds Ord Alice under Unit and Owner' ($script:lastExit -eq 0 -and $o -match 'Ord Alice' -and $o -match 'Unit: 1st \| Owner: Unit')
+    # Codex #12 r3: a doubtful header is reported for a sheet with NO match too, since it can hide the row.
+    $dbl = Join-Path $docs 'Doubt no match.xlsx'
+    New-Book $dbl @(((Row 1 @('Unit', 'Owner', '2FA')) + (Row 2 @('Ann', 'Smith', 'Yes', 'No')) + (Row 3 @('305', 'Hidden Carl', 'Y'))), ((Row 1 @('Unit', 'Owner')) + (Row 2 @('305', 'Seen Dan'))))
+    Write-Req @{ script = 'xlsx-lookup'; path = $dbl; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a sheet whose header is in doubt is named in a Check sheet line even when only another sheet matched' ($script:lastExit -eq 0 -and $o -match 'Seen Dan' -and $o -match "Check sheet 'Sheet1': \(Header row\? Row 2 was taken as the header")
+    # Codex #12 r3: a one-cell title is never the header, so a code-like real header below it is flagged, not lost.
+    $t2fa = Join-Path $docs 'Title over code header.xlsx'
+    New-Book $t2fa ((Row 1 @('Owners list')) + (Row 2 @('Unit', 'Owner', '2FA')) + (Row 3 @('305', 'Coded Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $t2fa; find = 'Alice' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a one-cell title is never the header: the code-like header row is taken and flagged' ($script:lastExit -eq 0 -and $o -match 'Coded Alice' -and $o -match 'Unit: 305' -and $o -match "Check sheet 'Sheet1': \(Header row\? No row is clearly the header; row 2 was taken")
     # Codex #12 r2: a header with a code-like name (2FA) is passed over for a wider row of text, so the result says
     # the row above could be the header.
     $tfa = Join-Path $docs 'Code header.xlsx'
