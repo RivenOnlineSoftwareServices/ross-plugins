@@ -207,11 +207,10 @@ try {
     # merged over Unit and Street), never filled on to the right edge. Merged across the whole header it is the
     # sheet's title. Not merged, it could be either: a keyed result from this sheet says so and asks
     # (Gemini #11 r3, Codex #12 r1, Gemini #12 r1).
-    $oneLabel = ''
+    $oneLabel = ''; $span = $null
     if ($above -and $rows[$hi - 1].Count -eq 1) {
       $bc = [int]@($rows[$hi - 1].Keys)[0]; $br = [string]$rowNum[$hi - 1]
       $text = (([string]@($rows[$hi - 1].Values)[0]) -replace '\s+', ' ').Trim()
-      $span = $null
       foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
         $ends = ([string]$mc.GetAttribute('ref')).Split(':')
         if ($ends.Count -eq 2 -and ($ends[0] -replace '[A-Za-z]', '') -eq $br -and ($ends[1] -replace '[A-Za-z]', '') -eq $br -and (Get-ColNumber $ends[0]) -eq $bc) { $span = @($bc, (Get-ColNumber $ends[1])) }
@@ -251,12 +250,19 @@ try {
     $keyed = $isNumber -or [bool]$KeyHeader
     if ($hdrDoubt) { [void]$doubts.Add("'$label': $hdrDoubt") }
     if ($oneLabel) { [void]$doubts.Add("'$label': (Title or group? The row above the header holds only '$oneLabel'. If it labels only some columns, a column under it may belong to it: confirm before using a name.)") }
-    $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { $rows[$r][$_] }) -join ' | ') }
+    # Each cell as column=value, the value quoted with any ' doubled, so a moved column or a merged label over
+    # other columns changes the line and needs confirming again (Codex #12 r7).
+    $colName = { param($n) $t = ''; while ($n -gt 0) { $m = ($n - 1) % 26; $t = [string][char](65 + $m) + $t; $n = [int][math]::Floor(($n - 1) / 26) }; $t }
+    $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { "$(& $colName $_)='" + ([string]$rows[$r][$_]).Replace("'", "''") + "'" }) -join ' ') }
     if ($hi -lt 0) { [void]$layouts.Add("'$label': no header row found") }
     else {
-      $lay = "'$label': header row $($rowNum[$hi]): '$(& $cellsOf $hi)'"
-      if ($above -and $rows[$hi - 1].Count -ge 2) { $lay += "; group row $($rowNum[$hi - 1]): '$(& $cellsOf ($hi - 1))'" }
-      elseif ($above -and $rows[$hi - 1].Count -eq 1) { $lay += "; row $($rowNum[$hi - 1]) holds only '$(& $cellsOf ($hi - 1))'$(if ($oneLabel) { '' } elseif ($group.Count -gt 0) { ' (merged over some columns: a group)' } else { ' (merged across the header: a title)' })" }
+      $lay = "'$label': header row $($rowNum[$hi]): $(& $cellsOf $hi)"
+      if ($above -and $rows[$hi - 1].Count -ge 2) { $lay += "; group row $($rowNum[$hi - 1]): $(& $cellsOf ($hi - 1))" }
+      elseif ($above -and $rows[$hi - 1].Count -eq 1) {
+        $lay += "; row $($rowNum[$hi - 1]) holds only $(& $cellsOf ($hi - 1))"
+        if ($null -ne $span -and $span[1] -gt $span[0]) { $lay += " merged $(& $colName $span[0])-$(& $colName $span[1])$(if ($group.Count -gt 0) { ' (a group over those columns)' } else { ' (across the header: a title)' })" }
+        else { $lay += ' not merged' }
+      }
       [void]$layouts.Add($lay)
     }
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }

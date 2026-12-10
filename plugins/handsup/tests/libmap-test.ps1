@@ -553,17 +553,27 @@ if ($lm.Success) {
     # Gemini #12 final: every searched sheet prints the layout it was read with, so the person confirms it.
     Write-Req @{ script = 'xlsx-lookup'; path = $dbl; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: each searched sheet prints a Layout line with its header row number and text' ($o -match "Layout 'Sheet1': header row 2: 'Ann \| Smith \| Yes \| No'" -and $o -match "Layout 'Sheet2': header row 1: 'Unit \| Owner'")
+    Check 'xlsx-lookup 0.3.4: each searched sheet prints a Layout line with its header row number and text' ($o -match "Layout 'Sheet1': header row 2: A='Ann' B='Smith' C='Yes' D='No'" -and $o -match "Layout 'Sheet2': header row 1: A='Unit' B='Owner'")
     Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: the Layout line names a merged label as a group' ($o -match "Layout 'Sheet1': header row 2: 'Owner \| Email \| Unit \| Street'; row 1 holds only 'Postal Address' \(merged over some columns: a group\)")
+    Check 'xlsx-lookup 0.3.4: the Layout line names a merged label as a group' ($o -match "Layout 'Sheet1': header row 2: A='Owner' B='Email' C='Unit' D='Street'; row 1 holds only C='Postal Address' merged C-D \(a group over those columns\)")
+    # Codex #12 r7: the Layout line carries column positions, so the same header text moved gives another line,
+    # and a value holding a quote is written unambiguously.
+    $mov = Join-Path $docs 'Moved column.xlsx'
+    New-Book $mov ((('<row r="1">' + (Cell 'A1' 'Unit') + (Cell 'C1' "Owner's name") + '</row>')) + (('<row r="2">' + (Cell 'A2' '305') + (Cell 'C2' 'Moved Owner') + '</row>')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $mov; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: the Layout line names each header cell by column and doubles a quote in a value' ($o -match 'Moved Owner' -and $o -match "Layout 'Sheet1': header row 1: A='Unit' C='Owner''s name'")
+    Write-Req @{ script = 'xlsx-lookup'; path = $unm; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: an unmerged one-cell label is shown in the Layout line as not merged' ($o -match "row 1 holds only C='Postal Address' not merged")
     # Gemini #12 final P1: a group row above a wider code-like header wins as the header, so the wider row below is
     # named as possibly the header, and the Layout line shows the group row was taken.
     $gch = Join-Path $docs 'Group over code header.xlsx'
     New-Book $gch ((('<row r="1">' + (Cell 'A1' 'Unit') + (Cell 'C1' 'Owner') + '</row>')) + (Row 2 @('Erf', 'Unit', 'Name', '2FA')) + (Row 3 @('305', '12', 'Erf Alice', 'Y')) + (Row 4 @('12', '305', 'Unit Bob', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $gch; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a wider possible header below the chosen one is flagged, and the Layout shows the row taken' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header: 'Erf \| Unit \| Name \| 2FA'" -and $o -match "Layout 'Sheet1': header row 1: 'Unit \| Owner'")
+    Check 'xlsx-lookup 0.3.4: a wider possible header below the chosen one is flagged, and the Layout shows the row taken' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header: 'Erf \| Unit \| Name \| 2FA'" -and $o -match "Layout 'Sheet1': header row 1: A='Unit' C='Owner'")
     # Gemini #12 final P2: an unmerged label above the header is flagged on a surname search too.
     Write-Req @{ script = 'xlsx-lookup'; path = $unm; find = 'Loose' }
     $o = Run-Command $lookup 'powershell'
