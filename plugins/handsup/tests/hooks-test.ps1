@@ -178,6 +178,8 @@ Check 'NotebookEdit in the workspace blocks' ((Stop-Run @($nb) @{}) -match 'bloc
 # Gemini PR #9 finder P3-2: NotebookEdit's file is its notebook_path; an extra file_path naming an exempt file changes nothing.
 $nb2 = @{ type = 'tool_use'; name = 'NotebookEdit'; input = @{ notebook_path = (Join-Path $ws 'budget.ipynb'); file_path = (Join-Path $env:USERPROFILE 'HandsUp\request.json'); new_source = 'x = 1' } }
 Check 'NotebookEdit with an extra file_path naming the request file is still work (blocks)' ((Stop-Run @($nb2) @{}) -match 'block')
+$nb3 = @{ type = 'tool_use'; name = 'notebookedit'; input = $nb2.input }
+Check 'the same with the tool name in other letter case is still work (blocks)' ((Stop-Run @($nb3) @{}) -match 'block')
 $paren = @{ type = 'tool_use'; name = 'PowerShell'; input = @{ command = "Write-Output (Set-Content letter.txt 'changed')" } }
 $procsub = @{ type = 'tool_use'; name = 'Bash'; input = @{ command = 'cat <(touch letter.txt)' } }
 Check 'a write inside parentheses blocks' ((Stop-Run @($paren) @{}) -match 'block')
@@ -592,9 +594,11 @@ $dense = '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_i
 $dl8 = @(Lines @($prompt1) 'd8a.jsonl') + $dense + @(Lines @($letter, (PathCall (Join-Path $ws 'log.md') 'D8'), (OkFor 'D8')) 'd8b.jsonl')
 $sw = [Diagnostics.Stopwatch]::StartNew(); $o9 = Run-Lines $dl8 'd8.jsonl'; $secs = $sw.Elapsed.TotalSeconds
 Check ("a dense 11-million-character line inside the walk limit is parsed: the log counts ({0:N1} s, under 10)" -f $secs) ($secs -lt 10 -and -not $o9.Trim())
+# Only the hook run is timed: the transcript written above is reused (Gemini PR #9 second pass).
 $env:HANDSUP_TEST_BUDGET_MS = '2000'
-$sw = [Diagnostics.Stopwatch]::StartNew(); $o9 = Run-Lines $dl8 'd8c.jsonl'; $secs = $sw.Elapsed.TotalSeconds
-Remove-Item Env:HANDSUP_TEST_BUDGET_MS
+try {
+    $sw = [Diagnostics.Stopwatch]::StartNew(); $o9 = (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = (Join-Path $Root 'd8.jsonl'); stop_hook_active = $false } | ConvertTo-Json -Compress)).Out; $secs = $sw.Elapsed.TotalSeconds
+} finally { Remove-Item Env:HANDSUP_TEST_BUDGET_MS }
 Check ("the same line, whose parse would end past a 2-second limit: not parsed, one nudge in {0:N1} s (under 2: parsing it takes longer)" -f $secs) ($secs -lt 2 -and $o9 -match 'you changed files')
 
 # Codex PR #8 round 1: the fallback when the transcript cannot be read whole. The budget can only be LOWERED
@@ -697,10 +701,15 @@ Check 'a half-written LAST line after LOGGED work: the fallback nudges (with the
 # Codex PR #9 round 1, P2: a blank line is not a record, so the transcript is not whole: one nudge, after LOGGED work
 # too (only the fallback can block there).
 Check 'a blank line after LOGGED work: the fallback nudges' ((Run-Lines ($logged + '') 'blank1.jsonl') -match 'you changed files')
+# Gemini PR #9 second pass: whitespace only, or a line that parses to something other than an object, is not a record.
+foreach ($bad in @(@('a whitespace-only line', "  `t "), @('a "null" line', 'null'), @('a "false" line', 'false'), @('a number line', '0'), @('a string line', '"x"'),
+        @('an array holding one empty object', '[{}]'), @('an array holding one record', '[{"type":"assistant","message":{"content":[]}}]'), @('an empty array', '[]'))) {
+    Check "$($bad[0]) after LOGGED work: the fallback nudges" ((Run-Lines ($logged + $bad[1]) ("scal-" + $bad[0].Length + ".jsonl")) -match 'you changed files')
+}
 Check 'a blank line in the middle, before LOGGED work: the fallback nudges' ((Run-Lines (@($logged[0], '') + $logged[1..($logged.Count - 1)]) 'blank2.jsonl') -match 'you changed files')
 # Gemini PR #9 finder P3-3: in per-turn mode the complete prompt after the work passes, so only the cut line can block.
 Check 'fixture: per-turn mode, the work then a complete prompt passes' (-not (Turn-Lines ($two + $plainPrompt) 'bad4a.jsonl').Trim())
-Check 'per-turn mode, the work then a half-written LAST line (maybe a new prompt cut short): one nudge' ((Turn-Lines ($two + '{"type":"user","message":{"role":"us') 'bad4.jsonl') -match 'block')
+Check 'per-turn mode, the work then a half-written LAST line (maybe a new prompt cut short): one nudge' ((Turn-Lines ($two + $plainPrompt + '{"type":"user","message":{"role":"us') 'bad4.jsonl') -match 'block')
 $tb5 = Join-Path $Root 'bad5.jsonl'; Set-Content $tb5 ($two + $cut) -Encoding UTF8
 Check 'a half-written LAST line in the continuation after a block: passes (never loops)' (-not (Run-Hook 'stop-check.ps1' (@{ cwd = $ws; transcript_path = $tb5; stop_hook_active = $true } | ConvertTo-Json -Compress)).Out.Trim())
 # The budget cannot be RAISED. Held 8.5 s with a huge test budget, the 8-second walk limit still fires (well

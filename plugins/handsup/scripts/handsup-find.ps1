@@ -274,10 +274,27 @@ function Test-PlainPathOnce([string]$file) {
     try { if ((New-Object IO.DriveInfo ($letter + ':')).DriveType -ne [IO.DriveType]::Fixed) { return $false } } catch { return $false }
     $map = Get-SubstMap
     if ($null -eq $map -or $map.ContainsKey($letter)) { return $false }
+    # The link walk runs first: it costs under a millisecond, and a file that is itself a link is refused
+    # before fsutil could follow it somewhere slow (Gemini PR #9 second pass).
+    $d = $file.TrimEnd('\')
+    while ($d.Length -gt 2) {
+        # GetAttributes is asked directly: File.Exists and Directory.Exists swallow every error (access
+        # denied, a path too long) and answer "no", which would skip the check (Gemini PR #9 finder P3-1).
+        # Only "not there (yet)" is let through; any other error means not plain.
+        try {
+            if (([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+        } catch { return $false }
+        $up = [IO.Path]::GetDirectoryName($d)
+        if (-not $up) { break }
+        $d = $up.TrimEnd('\')
+    }
     if ([IO.File]::Exists($file)) {
         # fsutil runs with a bounded wait (Codex PR #9 round 2, P2): if it has not answered in 2 seconds it is
-        # stopped and the path is not plain, so a stalled check costs at most 2 s of Claude Code's 15.
+        # stopped and the path is not plain, so a stalled check costs at most 2 s of Claude Code's 15. Its
+        # output is read with a bounded wait too (Codex PR #9 round 3 note), and the process is always released.
         # Test seam: HANDSUP_TEST_LINK_STALL runs the fixed system ping (about 9 s) in its place.
+        $proc = $null
         try {
             $psi = New-Object Diagnostics.ProcessStartInfo
             if ($env:HANDSUP_TEST_LINK_STALL) {
@@ -291,23 +308,10 @@ function Test-PlainPathOnce([string]$file) {
             $proc.StandardInput.Close()   # nothing to answer a prompt with
             $outTask = $proc.StandardOutput.ReadToEndAsync(); $null = $proc.StandardError.ReadToEndAsync()
             if (-not $proc.WaitForExit(2000)) { try { $proc.Kill() } catch { }; return $false }
-            $proc.WaitForExit()
+            if (-not $outTask.Wait(1000)) { return $false }
             $names = @($outTask.Result -split "`r?`n" | Where-Object { $_.Trim() })
             if ($proc.ExitCode -ne 0 -or $names.Count -ne 1) { return $false }
-        } catch { return $false }
-    }
-    $d = $file.TrimEnd('\')
-    while ($d.Length -gt 2) {
-        # GetAttributes is asked directly: File.Exists and Directory.Exists swallow every error (access
-        # denied, a path too long) and answer "no", which would skip the check (Gemini PR #9 finder P3-1).
-        # Only "not there (yet)" is let through; any other error means not plain.
-        try {
-            if (([IO.File]::GetAttributes($d) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $false }
-        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
-        } catch { return $false }
-        $up = [IO.Path]::GetDirectoryName($d)
-        if (-not $up) { break }
-        $d = $up.TrimEnd('\')
+        } catch { return $false } finally { if ($proc) { $proc.Dispose() } }
     }
     return $true
 }

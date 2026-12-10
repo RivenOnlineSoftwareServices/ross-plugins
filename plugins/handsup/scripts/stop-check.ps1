@@ -17,7 +17,7 @@
 #   - otherwise: one nudge when there is unlogged work. That is at most one nudge per stop, and
 #     Claude's next stop is a continuation (stop_hook_active true), so at most one per turn.
 #   - a transcript that cannot be read whole (missing, locked, over 100 MB, a blank line or a
-#     line that is not JSON, one line over 12 million characters or too large to parse inside the
+#     line that is not a JSON object, one line over 12 million characters or too large to parse inside the
 #     walk limit, or past the 8-second walk limit): one nudge (not proof that no work happened).
 #     Such a line stays in the chat, so every later stop there nudges too; Claude Code keeps tool
 #     output far below that size, so this is accepted.
@@ -197,15 +197,22 @@ try {
 if (-not $unreadable) {
 foreach ($line in [IO.File]::ReadLines($tp)) {
     if ($hookClock.Elapsed.TotalSeconds -gt $walkLimit) { $unreadable = $true; break }
-    # A blank line is not a record: the transcript is not whole (Codex PR #9 round 1, P2).
-    if (-not $line) { $unreadable = $true; break }
+    # A blank line, whitespace only included, is not a record: the transcript is not whole (Codex PR #9
+    # round 1, P2; Gemini PR #9 second pass: whitespace parses to nothing and was skipped).
+    if ([string]::IsNullOrWhiteSpace($line)) { $unreadable = $true; break }
     # One line is parsed in one call that cannot be interrupted, so its cost is judged BEFORE the call (Gemini PR #9
     # finder P2-2): dense JSON (arrays, objects) took 0.21 s per million characters on Windows PowerShell 5.1,
-    # measured; 0.25 s is used. A line that would end past the walk limit, or any line over 12 million characters
-    # (3 s even on a laptop twice as slow), makes the transcript unreadable: one nudge, never Claude Code's 15 s kill.
+    # measured (small objects were faster, 0.16 s); 0.25 s is used. A line that would end past the walk limit, or
+    # any line over 12 million characters (about 2.5 s here, about 5 s on a laptop twice as slow, so the hook still
+    # ends near 13 s at worst), makes the transcript unreadable: one nudge, never Claude Code's 15 s kill.
     if ($line.Length -gt 12000000 -or ($hookClock.Elapsed.TotalSeconds + $line.Length * 0.00000025) -gt $walkLimit) { $unreadable = $true; break }
-    $o = $null; try { $o = if ($js) { $js.DeserializeObject($line) } else { $line | ConvertFrom-Json } } catch { $unreadable = $true; break }
-    if (-not $o) { continue }
+    # The parsed value is assigned inside each branch, never through a pipeline or an if-expression, which
+    # would unwrap a one-element array ("[{}]") into the object inside it (Codex PR #10 round 1, P2).
+    $o = $null
+    try { if ($js) { $o = $js.DeserializeObject($line) } else { $o = ConvertFrom-Json -InputObject $line -NoEnumerate } } catch { $unreadable = $true; break }
+    # Every record is a JSON object. A line that parses to anything else (null, false, a number, a string) is
+    # not a record: the transcript is not whole (Gemini PR #9 second pass).
+    if ($null -eq $o -or -not ($o -is [Collections.IDictionary] -or $o -is [Management.Automation.PSCustomObject])) { $unreadable = $true; break }
     # Records other than Claude's calls and the person's side (progress, snapshots, summaries) are
     # skipped before anything else is read from them (Gemini PR #8 item 3: per-line cost).
     $rt = $o.type
@@ -245,7 +252,7 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
         } elseif ($editTools -contains $tool) {
             # NotebookEdit names its file in notebook_path, the others in file_path: the field is chosen by
             # the tool's name, so an extra field cannot name another file (Gemini PR #9 finder P3-2).
-            $p = Get-NormalPath $(if ($tool -ceq 'NotebookEdit') { [string]$c.input.notebook_path } else { [string]$c.input.file_path })
+            $p = Get-NormalPath $(if ($tool -eq 'NotebookEdit') { [string]$c.input.notebook_path } else { [string]$c.input.file_path })
             # An edit is WORK unless it is one of the two exempt files, named by a plain path. The
             # workspace log.md counts as logging once its result arrives without an error.
             if ($p -and -not $p.StartsWith('?') -and $p -eq $logKey -and $c.id -and (Test-PlainPath $p)) { $pendingLog[[string]$c.id] = $k }
