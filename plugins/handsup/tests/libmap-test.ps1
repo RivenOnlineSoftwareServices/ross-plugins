@@ -556,7 +556,7 @@ if ($lm.Success) {
     Check 'xlsx-lookup 0.3.4: each searched sheet prints a Layout line with its header row number and text' ($o -match "Layout 'Sheet1': header row 2: A='Ann' B='Smith' C='Yes' D='No'" -and $o -match "Layout 'Sheet2': header row 1: A='Unit' B='Owner'")
     Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: the Layout line names a merged label as a group' ($o -match "Layout 'Sheet1': header row 2: A='Owner' B='Email' C='Unit' D='Street'; row 1 holds only C='Postal Address' merged C-D \(a group over those columns\)")
+    Check 'xlsx-lookup 0.3.4: the Layout line names a merged label as a group' ($o -match "Layout 'Sheet1': header row 2: A='Owner' B='Email' C='Unit' D='Street'; row 1 holds only C='Postal Address'; merged cells: C1:D1")
     # Codex #12 r7: the Layout line carries column positions, so the same header text moved gives another line,
     # and a value holding a quote is written unambiguously.
     $mov = Join-Path $docs 'Moved column.xlsx'
@@ -566,7 +566,25 @@ if ($lm.Success) {
     Check 'xlsx-lookup 0.3.4: the Layout line names each header cell by column and doubles a quote in a value' ($o -match 'Moved Owner' -and $o -match "Layout 'Sheet1': header row 1: A='Unit' C='Owner''s name'")
     Write-Req @{ script = 'xlsx-lookup'; path = $unm; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: an unmerged one-cell label is shown in the Layout line as not merged' ($o -match "row 1 holds only C='Postal Address' not merged")
+    Check 'xlsx-lookup 0.3.4: an unmerged one-cell label is shown in the Layout line as not merged' ($o -match "row 1 holds only C='Postal Address'; merged cells: none")
+    # Codex #12 r8: the same values with another merge range, or in other columns, give another Layout line;
+    # a merge down (C1:C2) is listed too.
+    $layOf = { param($o) ([regex]::Match($o, "Layout 'Sheet1': [^\r\n]*")).Value }
+    $mA = Join-Path $docs 'Merge CD.xlsx'; $mB = Join-Path $docs 'Merge CE.xlsx'; $mV = Join-Path $docs 'Merge down.xlsx'
+    $grpRows = (('<row r="1">' + (Cell 'A1' 'Owner') + (Cell 'C1' 'Postal Address') + '</row>')) + (Row 2 @('Name', 'Email', 'Unit', 'Street', 'Code')) + (Row 3 @('Merge Ann', 'm@x.test', '305', 'Main', '7700'))
+    New-Book $mA $grpRows -merges @{ 1 = @('C1:D1') }
+    New-Book $mB $grpRows -merges @{ 1 = @('C1:E1') }
+    New-Book $mV ((('<row r="1">' + (Cell 'C1' 'Postal Address') + '</row>')) + (Row 2 @('Owner', 'Email', 'Unit', 'Street')) + (Row 3 @('Down Ann', 'd@x.test', '305', 'Main'))) -merges @{ 1 = @('C1:C2') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $mA; find = 'Merge' }; $la = & $layOf (Run-Command $lookup 'powershell')
+    Write-Req @{ script = 'xlsx-lookup'; path = $mB; find = 'Merge' }; $lb = & $layOf (Run-Command $lookup 'powershell')
+    Check 'xlsx-lookup 0.3.4: a group row merged C-D or C-E gives two different Layout lines that name the range' ($la -match 'merged cells: C1:D1' -and $lb -match 'merged cells: C1:E1' -and $la -ne $lb)
+    Write-Req @{ script = 'xlsx-lookup'; path = $mV; find = 'Down' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a label merged down (C1:C2) is listed in the Layout line and flagged' ($o -match 'Down Ann' -and $o -match 'merged cells: C1:C2' -and $o -match "Check sheet 'Sheet1': \(Title or group\?")
+    $orig = Join-Path $docs 'Original column.xlsx'
+    New-Book $orig ((Row 1 @('Unit', "Owner's name")) + (Row 2 @('305', 'Moved Owner')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $orig; find = '305' }; $lo = & $layOf (Run-Command $lookup 'powershell')
+    Write-Req @{ script = 'xlsx-lookup'; path = $mov; find = '305' }; $lm = & $layOf (Run-Command $lookup 'powershell')
+    Check 'xlsx-lookup 0.3.4: the same header text in column B or moved to column C gives two different Layout lines' ($lo -match "A='Unit' B='Owner''s name'" -and $lm -match "A='Unit' C='Owner''s name'" -and $lo -ne $lm)
     # Gemini #12 final P1: a group row above a wider code-like header wins as the header, so the wider row below is
     # named as possibly the header, and the Layout line shows the group row was taken.
     $gch = Join-Path $docs 'Group over code header.xlsx'

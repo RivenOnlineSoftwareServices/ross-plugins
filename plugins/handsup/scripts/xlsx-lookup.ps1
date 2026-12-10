@@ -258,11 +258,16 @@ try {
     else {
       $lay = "'$label': header row $($rowNum[$hi]): $(& $cellsOf $hi)"
       if ($above -and $rows[$hi - 1].Count -ge 2) { $lay += "; group row $($rowNum[$hi - 1]): $(& $cellsOf ($hi - 1))" }
-      elseif ($above -and $rows[$hi - 1].Count -eq 1) {
-        $lay += "; row $($rowNum[$hi - 1]) holds only $(& $cellsOf ($hi - 1))"
-        if ($null -ne $span -and $span[1] -gt $span[0]) { $lay += " merged $(& $colName $span[0])-$(& $colName $span[1])$(if ($group.Count -gt 0) { ' (a group over those columns)' } else { ' (across the header: a title)' })" }
-        else { $lay += ' not merged' }
-      }
+      elseif ($above -and $rows[$hi - 1].Count -eq 1) { $lay += "; row $($rowNum[$hi - 1]) holds only $(& $cellsOf ($hi - 1))" }
+      # Every merged range that touches the header row or the row above it, exactly as the file has it (across,
+      # down or both), so a changed merge changes the line (Codex #12 r8).
+      $top = if ($hi -ge 1) { $rowNum[$hi - 1] } else { $rowNum[$hi] }; $bot = $rowNum[$hi]
+      $mrefs = @(foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
+        $ref = [string]$mc.GetAttribute('ref'); $ends = $ref.Split(':')
+        $r1 = [int]($ends[0] -replace '[A-Za-z]', ''); $r2 = [int]($ends[$ends.Count - 1] -replace '[A-Za-z]', '')
+        if ([math]::Min($r1, $r2) -le $bot -and [math]::Max($r1, $r2) -ge $top) { $ref.ToUpper() }
+      })
+      $lay += "; merged cells: $(if ($mrefs.Count -gt 0) { $mrefs -join ', ' } else { 'none' })"
       [void]$layouts.Add($lay)
     }
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
