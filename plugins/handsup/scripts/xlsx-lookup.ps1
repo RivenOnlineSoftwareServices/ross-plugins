@@ -262,17 +262,15 @@ try {
         $mNote = "Row $($rowNum[$hi]), taken as the header, has merged cells ($($hm -join ', ')), so it may be a group row over the real header or part of a header over two rows."
         $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $mNote)" } else { "(Header row? $mNote Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)" }
       }
-      # Every other row in the top 10 that may be part of the header and is not on the Layout line is named, by number
-      # only (Gemini finder on #14, 1e8fe375 and 6635976f; Codex r3): ABOVE the header, every row (nothing above it is
-      # read as data) unless each of its cells was read as a label; BELOW it, a one-cell row (a sub-header, a year)
-      # or a row with cells merged across columns (a group or sub-header row of years or dates). Rows already named
-      # as possible headers are not repeated.
-      $acrossRows = @{}; foreach ($m in $merges) { if ($m.C2 -gt $m.C1) { for ($r = $m.R1; $r -le $m.R2; $r++) { $acrossRows[$r] = $true } } }
+      # Every other row in the top 10 that is not on the Layout line is named, by number only: no rule tells a row of
+      # data from a sub-header (a row of years under two Owner columns looks like data), so none is guessed (Gemini
+      # finder on #14, 1e8fe375 and 6635976f; Codex r3 and r5). ABOVE the header a row is skipped only if each of its
+      # cells was read as a label; rows already named as possible headers are not repeated. It costs no extra question:
+      # the sheet's Layout line is confirmed once per fingerprint anyway, and the fingerprint covers these rows.
       $sRows = @(foreach ($i in $winRows) {
         if ($i -eq $hi -or $others -contains $i) { continue }
         $rn = [int]$rowNum[$i]
-        if ($i -lt $hi) { if (@($rows[$i].Keys | Where-Object { -not $labelCells.ContainsKey("$rn,$_") }).Count -gt 0) { $rn } }
-        elseif ($rows[$i].Count -eq 1 -or $acrossRows.ContainsKey($rn)) { $rn }
+        if ($i -gt $hi -or @($rows[$i].Keys | Where-Object { -not $labelCells.ContainsKey("$rn,$_") }).Count -gt 0) { $rn }
       })
       if ($sRows.Count -gt 0) {
         $sNote = "Row$(if ($sRows.Count -gt 1) { 's' }) $($sRows -join ', ') $(if ($sRows.Count -gt 1) { 'were' } else { 'was' }) not read as part of the header but may be part of it or label its columns."

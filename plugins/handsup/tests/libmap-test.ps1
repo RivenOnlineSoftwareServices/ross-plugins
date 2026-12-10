@@ -15,6 +15,8 @@ param([Parameter(Mandatory = $true)][string]$Root, [string]$Skills = '')
 $ErrorActionPreference = 'Stop'
 $fail = 0
 function Check($name, $cond) { if ($cond) { "PASS $name" } else { "FAIL $name"; $script:fail++ } }
+# Is sheet row $n among the rows a Header row? line names as "not read as part of the header"?
+function Named([string]$out, [int]$n) { $out -match "Rows? (?:[0-9]+, )*$n(?:, [0-9]+)* (?:was|were) not read as part of the header but may be part of it or label its columns" }
 
 $plug = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $scriptsDir = Join-Path $plug 'scripts'
@@ -639,19 +641,19 @@ if ($lm.Success) {
     $x1 = Join-Path $docs 'Sub header row.xlsx'
     New-Book $x1 ((Row 1 @('Unit', 'Owner', 'Tenant')) + (('<row r="2">' + (Cell 'B2' 'Former') + '</row>')) + (Row 3 @('305', 'Sh Bob', 'Sh Alice')))
     Write-Req @{ script = 'xlsx-lookup'; path = $x1; find = 'Sh Bob' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: a one-cell text row just below the header is flagged Header row? by number' ($o -match 'Header row\? Row 2 was not read as part of the header but may be part of it or label its columns\.' -and $o -notmatch "'Former'")
+    Check 'xlsx-lookup 0.3.6: a one-cell text row just below the header is flagged Header row? by number' ((Named $o 2) -and $o -notmatch "'Former'")
     $x2 = Join-Path $docs 'Three row header.xlsx'
     New-Book $x2 ((('<row r="1">' + (Cell 'B1' 'Former') + '</row>')) + (('<row r="2">' + (Cell 'B2' 'Owner') + (Cell 'D2' 'Tenant') + '</row>')) + (Row 3 @('Unit', 'Name', 'Email', 'Name', 'Email')) + (Row 4 @('305', 'Th Bob', 'b@x.test', 'Th Dave', 'd@x.test'))) -merges @{ 1 = @('B1:E1', 'B2:C2', 'D2:E2') }
     Write-Req @{ script = 'xlsx-lookup'; path = $x2; find = 'Th Bob' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: a one-cell group row two rows above the header is named' ($o -match 'Row 1 was not read as part of the header but may be part of it or label its columns\.')
+    Check 'xlsx-lookup 0.3.6: a one-cell group row two rows above the header is named' ((Named $o 1))
     $x3 = Join-Path $docs 'Title gap header.xlsx'
     New-Book $x3 ((('<row r="1">' + (Cell 'A1' 'Former Owners') + '</row>')) + (Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Tg Bob')))
     Write-Req @{ script = 'xlsx-lookup'; path = $x3; find = 'Tg Bob' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: a one-cell row above a blank row above the header is named' ($o -match 'Row 1 was not read as part of the header')
+    Check 'xlsx-lookup 0.3.6: a one-cell row above a blank row above the header is named' ((Named $o 1))
     $x4 = Join-Path $docs 'Label row not repeated.xlsx'
     New-Book $x4 ((('<row r="1">' + (Cell 'A1' 'Register') + '</row>')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Lr Bob')))
     Write-Req @{ script = 'xlsx-lookup'; path = $x4; find = 'Lr Bob' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: CONTROL: a one-cell row just above the header stays a Title or group? line only' ($o -match 'Title or group\?' -and $o -notmatch 'not read as part of the header')
+    Check 'xlsx-lookup 0.3.6: CONTROL: a one-cell row just above the header stays a Title or group? line only' ($o -match 'Title or group\?' -and -not (Named $o 1))
     $x5 = Join-Path $docs 'No r attributes.xlsx'
     New-Book $x5 (('<row><c t="inlineStr"><is><t>Unit</t></is></c><c t="inlineStr"><is><t>Owner</t></is></c></row>') + ('<row><c><v>305</v></c><c t="inlineStr"><is><t>Nr Alice</t></is></c></row>'))
     Write-Req @{ script = 'xlsx-lookup'; path = $x5; find = '305' }; $o = Run-Command $lookup 'powershell'
@@ -666,28 +668,32 @@ if ($lm.Success) {
     $x7 = Join-Path $docs 'Row number inferred.xlsx'
     New-Book $x7 ((Row 1 @('Unit', 'Owner')) + (Row 2 @('305', 'Rn Alice')) + ('<row><c t="inlineStr"><is><t>Note</t></is></c></row>'))
     Write-Req @{ script = 'xlsx-lookup'; path = $x7; find = 'Rn Alice' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: a row with no r after row 2 is row 3' ($o -match 'Row 3 was not read as part of the header but may be part of it or label its columns\.')
+    Check 'xlsx-lookup 0.3.6: a row with no r after row 2 is row 3' ((Named $o 3))
     # Gemini finder on #14 6635976f: a row with a number above the header, years merged below it, empty cells and rows with no r.
     $y1 = Join-Path $docs 'Former owners year.xlsx'
     New-Book $y1 ((Row 1 @('Former Owners', '2024')) + (Row 3 @('Unit', 'Owner', 'Email')) + (Row 4 @('305', 'Fy Bob', 'fy@x.test')))
     Write-Req @{ script = 'xlsx-lookup'; path = $y1; find = 'Fy Bob' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: a row with a year two rows above the header is named' ($o -match 'Row 1 was not read as part of the header but may be part of it or label its columns\.' -and $o -notmatch 'Former Owners')
+    Check 'xlsx-lookup 0.3.6: a row with a year two rows above the header is named' ((Named $o 1) -and $o -notmatch 'Former Owners')
     $y2 = Join-Path $docs 'Years merged below.xlsx'
     New-Book $y2 ((Row 1 @('Unit', 'Owner', 'Email', 'Alt Owner', 'Email')) + (('<row r="2">' + (Cell 'B2' '2024') + (Cell 'D2' '2025') + '</row>')) + (Row 3 @('305', 'Ym Bob', 'b@x.test', 'Ym Alice', 'a@x.test'))) -merges @{ 1 = @('B2:C2', 'D2:E2') }
     Write-Req @{ script = 'xlsx-lookup'; path = $y2; find = 'Ym Bob' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: a row of years merged across columns just below the header is named' ($o -match 'Row 2 was not read as part of the header')
+    Check 'xlsx-lookup 0.3.6: a row of years merged across columns just below the header is named' ((Named $o 2))
+    $y5 = Join-Path $docs 'Years unmerged below.xlsx'
+    New-Book $y5 ((Row 1 @('Unit', 'Owner', 'Email', 'Owner', 'Email')) + (('<row r="2">' + (Cell 'B2' '2024') + (Cell 'D2' '2025') + '</row>')) + (Row 3 @('305', 'Yu Bob', 'b@x.test', 'Yu Alice', 'a@x.test')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $y5; find = 'Yu Bob' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a row of unmerged years just below the header is named (every row below it is)' ((Named $o 2) -and (Named $o 3) -and $o -notmatch '2024')
     $y3 = Join-Path $docs 'Merged down label only.xlsx'
     New-Book $y3 ((('<row r="1">' + (Cell 'A1' 'Register') + '</row>')) + (Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Md Carol'))) -merges @{ 1 = @('A1:A2') }
     Write-Req @{ script = 'xlsx-lookup'; path = $y3; find = 'Md Carol' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: CONTROL: a one-cell label merged down onto the row above the header stays a Title or group? line only' ($o -match 'Title or group\?' -and $o -notmatch 'not read as part of the header')
+    Check 'xlsx-lookup 0.3.6: CONTROL: a one-cell label merged down onto the row above the header stays a Title or group? line only' ($o -match 'Title or group\?' -and -not (Named $o 1))
     $y4 = Join-Path $docs 'Empty cells and rows.xlsx'
     New-Book $y4 (('<row><c t="inlineStr"><is><t>Unit</t></is></c><c/><c t="inlineStr"><is><t>Owner</t></is></c></row>') + '<row/>' + ('<row><c><v>305</v></c><c/><c t="inlineStr"><is><t>Ec Alice</t></is></c></row>') + ('<row><c t="inlineStr"><is><t>Note</t></is></c></row>'))
     Write-Req @{ script = 'xlsx-lookup'; path = $y4; find = '305' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: an empty cell or row with no r still takes its place' ($o -match "header row 1: A='Unit' C='Owner'" -and $o -match '- Unit: 305 \| Owner: Ec Alice' -and $o -match 'Row 4 was not read as part of the header')
+    Check 'xlsx-lookup 0.3.6: an empty cell or row with no r still takes its place' ($o -match "header row 1: A='Unit' C='Owner'" -and $o -match '- Unit: 305 \| Owner: Ec Alice' -and (Named $o 4))
     $x8 = Join-Path $docs 'Year group row.xlsx'
     New-Book $x8 ((('<row r="1"><c r="B1" t="inlineStr"><is><t>2024</t></is></c></row>')) + (Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Yr Alice')))
     Write-Req @{ script = 'xlsx-lookup'; path = $x8; find = 'Yr Alice' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: a one-cell row holding a number-like label (2024) is named too' ($o -match 'Row 1 was not read as part of the header but may be part of it or label its columns\.')
+    Check 'xlsx-lookup 0.3.6: a one-cell row holding a number-like label (2024) is named too' ((Named $o 1))
     # Gemini #12 final P3: a wrapped header cell keeps the Layout line on one line.
     $wrp = Join-Path $docs 'Wrapped layout.xlsx'
     New-Book $wrp ((Row 1 @("Door`nno", 'Owner')) + (Row 2 @('305', 'Wrapped Owner')))
