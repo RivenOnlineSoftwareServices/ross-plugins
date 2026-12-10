@@ -51,7 +51,7 @@ if ($true) {
     $kh = [string]$d.keyHeader
     if ($kh.Length -gt 50 -or $kh -match '[\x00-\x1F\x7F-\x9F]') { Stop-Request 'keyHeader must be up to 50 characters with no control characters' }
     # Inner runs of spaces count as one, as in the headers ("Door  no" is "Door no").
-    $KeyHeader = ($kh -replace ' +', ' ').Trim()
+    $KeyHeader = ($kh -replace '\s+', ' ').Trim()
     if (-not $KeyHeader) { Stop-Request 'keyHeader must not be blank' }
   }
   if ($d.PSObject.Properties.Name -contains 'max') {
