@@ -567,7 +567,7 @@ if ($lm.Success) {
     $g9 = Join-Path $docs 'All numbers.xlsx'
     New-Book $g9 ((Row 1 @('Unit', 'Owner', '2026')) + (Row 2 @('305', 'An Alice', 'Paid')))
     Write-Req @{ script = 'xlsx-lookup'; path = $g9; find = 'An Alice' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: a sheet with no header row is flagged Header row?' ($o -match "Check sheet 'Sheet1': \(Header row\? No header row was found" -and $o -match 'no header row found; top rows 1-10 fingerprint')
+    Check 'xlsx-lookup 0.3.5: a sheet with no header row is flagged Header row?' ($o -match "Check sheet 'Sheet1': \(Header row\? No header row was found; this sheet cannot be read reliably by column. Confirm that it holds no row to use" -and $o -match 'no header row found; top rows 1-10 fingerprint')
     $gA = Join-Path $docs 'Offset rows.xlsx'
     New-Book $gA ((Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Of Alice')))
     Write-Req @{ script = 'xlsx-lookup'; path = $gA; find = 'Of Alice' }; $o = Run-Command $lookup 'powershell'
@@ -694,7 +694,10 @@ if ($lm.Success) {
     New-Book $z2 ((Row 1 @('Sunset Register')) + (Row 10 @('Unit', 'Owner', 'Email', 'Alt Owner', 'Email')) + (('<row r="11">' + (Cell 'B11' 'Former') + (Cell 'D11' 'Present') + '</row>')) + (Row 12 @('305', 'Ten Bob', 'b@x.test', 'Ten Alice', 'a@x.test')))
     Write-Req @{ script = 'xlsx-lookup'; path = $z2; find = 'Ten Bob' }; $o2 = Run-Command $lookup 'powershell'
     $fpB = if ($o2 -match 'top rows 1-11 fingerprint (\S+)') { $Matches[1] } else { '' }
-    Check 'xlsx-lookup 0.3.6: the first row after a header on the 10th row is named and fingerprinted' ((Named $o 11) -and $fpA -ne '' -and $fpB -ne '' -and $fpA -ne $fpB)
+    New-Book $z2 ((Row 1 @('Sunset Register')) + (Row 10 @('Unit', 'Owner', 'Email', 'Alt Owner', 'Email')) + (('<row r="11">' + (Cell 'B11' 'Former') + (Cell 'D11' 'Current') + '</row>')) + (Row 12 @('305', 'Ten Bob', 'b@x.test', 'Ten Alice', 'a@x.test'))) -merges @{ 1 = @('B11:C11') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $z2; find = 'Ten Bob' }; $o3 = Run-Command $lookup 'powershell'
+    $fpC = if ($o3 -match 'top rows 1-11 fingerprint (\S+)') { $Matches[1] } else { '' }
+    Check 'xlsx-lookup 0.3.6: the first row after a header on the 10th row is named and fingerprinted, its text and merges included, never quoted' ((Named $o 11) -and $fpA -ne '' -and $fpB -ne '' -and $fpC -ne '' -and $fpA -ne $fpB -and $fpA -ne $fpC -and $o -notmatch 'Former|Current')
     $z3 = Join-Path $docs 'Partly read row above.xlsx'
     New-Book $z3 ((('<row r="1">' + (Cell 'A1' 'Postal Address') + (Cell 'C1' '2024') + '</row>')) + (('<row r="2">' + (Cell 'C2' 'Owner') + '</row>')) + (Row 3 @('Unit', 'Street', 'Name', 'Email')) + (Row 4 @('305', 'Main', 'Pr Alice', 'a@x.test'))) -merges @{ 1 = @('A1:B2', 'C2:D2') }
     Write-Req @{ script = 'xlsx-lookup'; path = $z3; find = 'Pr Alice' }; $o = Run-Command $lookup 'powershell'

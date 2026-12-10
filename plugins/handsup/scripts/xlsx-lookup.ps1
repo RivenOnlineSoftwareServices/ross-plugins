@@ -224,9 +224,9 @@ try {
     }
     $rowText = { param($r) (@($rows[$r].Keys | Sort-Object) | ForEach-Object { ([string]$rows[$r][$_]) -replace '\s+', ' ' }) -join ' | ' }
     if ($hi -lt 0) {
-      $hdrDoubt = "(Header row? No header row was found; the rows were read without column names. Confirm the layout before using a name.)"
+      $hdrDoubt = "(Header row? No header row was found; this sheet cannot be read reliably by column. Confirm that it holds no row to use before using a name; if it does, the layout is wrong.)"
     } else {
-      # EVERY other row in the first 10 that could be the header (2+ cells, no plain number) is named, above or
+      # EVERY other row in the window that could be the header (2+ cells, no plain number) is named, above or
       # below the one taken, wherever the data seems to start: no rule tells a header from a row of text, so none is
       # guessed (Gemini and Codex on #12; Codex #13 r1, r5, r6; Gemini final pass on #13). It may over-ask; the
       # person confirms once per fingerprint.
@@ -268,7 +268,7 @@ try {
         $mNote = "Row $($rowNum[$hi]), taken as the header, has merged cells ($($hm -join ', ')), so it may be a group row over the real header or part of a header over two rows."
         $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $mNote)" } else { "(Header row? $mNote Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)" }
       }
-      # Every other row in the top 10 that is not on the Layout line is named, by number only: no rule tells a row of
+      # Every other row in the window that is not on the Layout line is named, by number only: no rule tells a row of
       # data from a sub-header (a row of years under two Owner columns looks like data), so none is guessed (Gemini
       # finder on #14, 1e8fe375 and 6635976f; Codex r3 and r5). ABOVE the header a row is skipped only if each of its
       # cells was read as a label; rows already named as possible headers are not repeated. It costs no extra question:
@@ -319,7 +319,7 @@ try {
     $colName = { param($n) $t = ''; while ($n -gt 0) { $m = ($n - 1) % 26; $t = [string][char](65 + $m) + $t; $n = [int][math]::Floor(($n - 1) / 26) }; $t }
     # A wrapped cell (Alt+Enter) is shown on one line, its line breaks as spaces, so the line stays one line.
     $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { "$(& $colName $_)='" + ((([string]$rows[$r][$_]) -replace '\s+', ' ').Replace("'", "''")) + "'" }) -join ' ') }
-    # A fingerprint of every row the header is chosen from (the first 10 sheet rows from the first used one), on
+    # A fingerprint of every row in the window (the first 10 sheet rows from the first used one, through the row after the header), on
     # every Layout line, header found or not: any change there changes the line, so a saved confirmation never
     # covers a layout the person has not seen (Codex #13 r2, r3). It hashes the RAW values, whitespace and all,
     # each as row, column number and length-prefixed value, so no two different windows serialise alike; the
