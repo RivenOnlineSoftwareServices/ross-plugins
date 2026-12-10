@@ -527,6 +527,18 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $fpA; find = '305' }; $oA = Run-Command $lookup 'powershell'; $lA = & $layOf $oA
     Write-Req @{ script = 'xlsx-lookup'; path = $fpB; find = '305' }; $lB = & $layOf (Run-Command $lookup 'powershell')
     Check 'xlsx-lookup 0.3.5: a change to a later candidate row changes the Layout fingerprint, and a "-" row does not hide it' ($lA -match 'fingerprint [0-9a-f]{12}' -and $lB -match 'fingerprint [0-9a-f]{12}' -and $lA -ne $lB -and $oA -match "row 3 could also be the header: 'Erf \| Name \| 2FA'")
+    # Codex #13 r3: the fingerprint hashes raw values (a doubled space changes it), and a sheet with no header
+    # row carries one too.
+    $fpC = Join-Path $docs 'Fingerprint C.xlsx'
+    New-Book $fpC ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('-', '-', '-')) + (Row 3 @('Erf', 'Name', '2FA')) + (Row 4 @('305', 'Fp  Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $fpC; find = '305' }; $lC = & $layOf (Run-Command $lookup 'powershell')
+    Check 'xlsx-lookup 0.3.5: a doubled space in a top row changes the Layout fingerprint' ($lC -match 'fingerprint [0-9a-f]{12}' -and $lC -ne $lA)
+    $nhA = Join-Path $docs 'No header A.xlsx'; $nhB = Join-Path $docs 'No header B.xlsx'
+    New-Book $nhA ((Row 1 @('Owners')) + (Row 2 @('305 Nh Alice')))
+    New-Book $nhB ((Row 1 @('Tenants')) + (Row 2 @('305 Nh Alice')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $nhA; find = 'Nh Alice' }; $nA = & $layOf (Run-Command $lookup 'powershell')
+    Write-Req @{ script = 'xlsx-lookup'; path = $nhB; find = 'Nh Alice' }; $nB = & $layOf (Run-Command $lookup 'powershell')
+    Check 'xlsx-lookup 0.3.5: a sheet with no header row still has a fingerprint, and a changed row changes it' ($nA -match 'no header row found; top rows 1-10 fingerprint [0-9a-f]{12}' -and $nB -match 'fingerprint [0-9a-f]{12}' -and $nA -ne $nB)
     # Gemini #12 final P3: a wrapped header cell keeps the Layout line on one line.
     $wrp = Join-Path $docs 'Wrapped layout.xlsx'
     New-Book $wrp ((Row 1 @("Door`nno", 'Owner')) + (Row 2 @('305', 'Wrapped Owner')))

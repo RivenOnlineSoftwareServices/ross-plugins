@@ -261,7 +261,23 @@ try {
     $colName = { param($n) $t = ''; while ($n -gt 0) { $m = ($n - 1) % 26; $t = [string][char](65 + $m) + $t; $n = [int][math]::Floor(($n - 1) / 26) }; $t }
     # A wrapped cell (Alt+Enter) is shown on one line, its line breaks as spaces, so the line stays one line.
     $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { "$(& $colName $_)='" + ((([string]$rows[$r][$_]) -replace '\s+', ' ').Replace("'", "''")) + "'" }) -join ' ') }
-    if ($hi -lt 0) { [void]$layouts.Add("'$label': no header row found") }
+    # A fingerprint of every row the header is chosen from (the first 10 sheet rows from the first used one), on
+    # every Layout line, header found or not: any change there changes the line, so a saved confirmation never
+    # covers a layout the person has not seen (Codex #13 r2, r3). It hashes the RAW values, whitespace and all,
+    # each as row, column number and length-prefixed value, so no two different windows serialise alike; the
+    # spacing is collapsed only for display.
+    $fpText = ''
+    if ($rows.Count -gt 0) {
+      $win = New-Object System.Text.StringBuilder
+      for ($w = 0; $w -lt $rows.Count -and $rowNum[$w] -lt $rowNum[0] + 10; $w++) {
+        [void]$win.Append("r$($rowNum[$w]);")
+        foreach ($k in @($rows[$w].Keys | Sort-Object)) { $v = [string]$rows[$w][$k]; [void]$win.Append("c$k,$($v.Length):$v;") }
+      }
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win.ToString())) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+      $fpText = "; top rows $($rowNum[0])-$([int]$rowNum[0] + 9) fingerprint $fp"
+    }
+    if ($hi -lt 0) { [void]$layouts.Add("'$label': no header row found" + $fpText) }
     else {
       $lay = "'$label': header row $($rowNum[$hi]): $(& $cellsOf $hi)"
       if ($above -and $rows[$hi - 1].Count -ge 2) { $lay += "; group row $($rowNum[$hi - 1]): $(& $cellsOf ($hi - 1))" }
@@ -276,14 +292,7 @@ try {
         if ([math]::Min($r1, $r2) -le $bot -and [math]::Max($r1, $r2) -ge $top) { $ref.ToUpper() }
       })
       $lay += "; merged cells: $(if ($mrefs.Count -gt 0) { $mrefs -join ', ' } else { 'none' })"
-      # A fingerprint of every row the header is chosen from (the first 10 sheet rows from the first used one):
-      # any change there, to any candidate or heading row, changes the line, so a saved confirmation never covers
-      # a layout the person has not seen (Codex #13 r2).
-      $win = (@(for ($w = 0; $w -lt $rows.Count -and $rowNum[$w] -lt $rowNum[0] + 10; $w++) { "$($rowNum[$w]):" + (& $cellsOf $w) }) -join "`n")
-      $sha = [System.Security.Cryptography.SHA256]::Create()
-      try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win)) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
-      $lay += "; top rows $($rowNum[0])-$($rowNum[0] + 9) fingerprint $fp"
-      [void]$layouts.Add($lay)
+      [void]$layouts.Add($lay + $fpText)
     }
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
     if ($keyed -and $keyCols.Count -eq 0) {
