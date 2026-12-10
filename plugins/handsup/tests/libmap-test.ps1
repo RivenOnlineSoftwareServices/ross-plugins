@@ -419,15 +419,18 @@ if ($lm.Success) {
 
     # 0.3.3: a sectional scheme numbers units or doors, not erven. With no keyHeader, a sheet's key column is the
     # first of Erf, Unit, Unit no, Door, Door no, Section, Section no, Stand that it has.
-    function New-Book([string]$file, [string[]]$sheetRows) {
-        # One sheet per string of row XML, named Sheet1, Sheet2 ...
+    function New-Book([string]$file, [string[]]$sheetRows, [int[]]$hidden = @(), [int[]]$broken = @()) {
+        # One sheet per string of row XML, named Sheet1, Sheet2 ... A sheet number in $hidden is marked hidden;
+        # one in $broken points at a part that is not in the file.
         $parts = [ordered]@{
             '[Content_Types].xml' = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>'
             '_rels/.rels' = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>' }
         $sh = ''; $rl = ''
         for ($i = 1; $i -le $sheetRows.Count; $i++) {
-            $sh += "<sheet name=`"Sheet$i`" sheetId=`"$i`" r:id=`"rId$i`"/>"
-            $rl += "<Relationship Id=`"rId$i`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"worksheets/sheet$i.xml`"/>"
+            $st = if ($i -in $hidden) { ' state="hidden"' } else { '' }
+            $tg = if ($i -in $broken) { "worksheets/missing$i.xml" } else { "worksheets/sheet$i.xml" }
+            $sh += "<sheet name=`"Sheet$i`" sheetId=`"$i`"$st r:id=`"rId$i`"/>"
+            $rl += "<Relationship Id=`"rId$i`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"$tg`"/>"
             $parts["xl/worksheets/sheet$i.xml"] = '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + $sheetRows[$i - 1] + '</sheetData></worksheet>'
         }
         $parts['xl/workbook.xml'] = '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + $sh + '</sheets></workbook>'
@@ -473,7 +476,7 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $alnum; find = '305A'; keyHeader = 'Door no' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: keyHeader with 305A matches that door exactly (not 305AB, not an e-mail)' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -notmatch 'Beta Owner' -and $o -notmatch 'Gamma Owner')
-    # A column under a group label is never picked by itself, but keyHeader may name it in either form.
+    # A column under a group label is never picked by itself; keyHeader names it by its full name only.
     $grp = Join-Path $docs 'Grouped.xlsx'
     # The header row is the widest text row, so it has a third column; the group row above it labels A and B (B runs on into C).
     New-Book $grp ((Row 1 @('Owner', 'Postal Address')) + (Row 2 @('Name', 'Unit', 'Code')) + (Row 3 @('Right Grouped', '9', '7700')) + (Row 4 @('Wrong Grouped', '305', '8001')))
@@ -487,6 +490,43 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $alnum; find = '305A' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: 305A with no keyHeader matches door 305A only (not 305AB, not the e-mail 305a@)' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -notmatch 'Beta Owner' -and $o -notmatch 'Gamma Owner')
+    # Gemini #11 r2: keyHeader "Unit" names only an ungrouped Unit column, never "Postal Address Unit".
+    Write-Req @{ script = 'xlsx-lookup'; path = $grp; find = '305'; keyHeader = 'Unit' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: keyHeader Unit does not match the grouped "Postal Address Unit"' ($script:lastExit -eq 0 -and $o -notmatch 'Wrong Grouped' -and $o -match "No row has Unit '305'")
+    $mix = Join-Path $docs 'Unit and postal unit.xlsx'
+    New-Book $mix ((Row 1 @('', 'Owner', '', 'Postal Address')) + (Row 2 @('Unit', 'Name', 'Email', 'Unit', 'Code')) + (Row 3 @('305', 'Right Ungrouped', 'r@x.test', '12', '7700')) + (Row 4 @('12', 'Wrong Postal', 'w@x.test', '305', '8001')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $mix; find = '305'; keyHeader = 'Unit' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: keyHeader Unit with an ungrouped Unit and a postal Unit finds the ungrouped one and names it' ($script:lastExit -eq 0 -and $o -match 'Right Ungrouped' -and $o -notmatch 'Wrong Postal' -and $o -match "\(matched in column 'Unit'\)")
+    # Gemini #11 r2: a hidden sheet is marked, and a sheet that cannot be opened is named, never dropped.
+    $hid = Join-Path $docs 'Hidden and broken.xlsx'
+    New-Book $hid @(((Row 1 @('Door no', 'Owner')) + (Row 2 @('305', 'Current Owner'))), ((Row 1 @('Door no', 'Owner')) + (Row 2 @('305', 'Former Owner'))), ((Row 1 @('Door no', 'Owner')) + (Row 2 @('305', 'Unseen Owner')))) -hidden @(2) -broken @(3)
+    Write-Req @{ script = 'xlsx-lookup'; path = $hid; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: a hidden sheet is marked (hidden)' ($script:lastExit -eq 0 -and $o -match 'Sheet: Sheet2 \(hidden\)' -and $o -match 'Former Owner' -and $o -match 'Sheet: Sheet1\r?\n')
+    Check 'xlsx-lookup 0.3.3: a sheet that cannot be opened is named as not read' ($o -match "Could not read: 'Sheet3'" -and $o -notmatch 'Unseen Owner')
+    # Gemini #11 r2: a header wrapped onto two lines in Excel ("Door" newline "no") is the Door no column.
+    $wrap = Join-Path $docs 'Wrapped header.xlsx'
+    New-Book $wrap ((Row 1 @("Door`nno", 'Owner')) + (Row 2 @('305', 'Wrapped Owner')) + (Row 3 @('30', 'Other Owner')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $wrap; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: a wrapped "Door no" header is found as the key column' ($script:lastExit -eq 0 -and $o -match 'Wrapped Owner' -and $o -notmatch 'Other Owner' -and $o -match "\(matched in column 'Door no'\)")
+    # Gemini #11 r2: a one-letter unit is allowed with keyHeader (an exact match), still refused without it.
+    $abc = Join-Path $docs 'Lettered small.xlsx'
+    New-Book $abc ((Row 1 @('Unit', 'Owner')) + (Row 2 @('A', 'Unit A Owner')) + (Row 3 @('AB', 'Unit AB Owner')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $abc; find = 'A'; keyHeader = 'Unit' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: unit A with keyHeader matches unit A only' ($script:lastExit -eq 0 -and $o -match 'Unit A Owner' -and $o -notmatch 'Unit AB Owner')
+    Write-Req @{ script = 'xlsx-lookup'; path = $abc; find = 'A' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: a one-letter search with no keyHeader is still refused' ($script:lastExit -ne 0 -and $o -match 'at least 2 characters' -and $o -notmatch 'Owner')
+    # Gemini #11 r2: keyHeader makes a non-number (G05) exact too, not only numbers and 305A.
+    $g05 = Join-Path $docs 'Door G05.xlsx'
+    New-Book $g05 ((Row 1 @('Door no', 'Owner', 'Email')) + (Row 2 @('G05', 'Ground Owner', 'g@x.test')) + (Row 3 @('G050', 'Other Ground', 'o@x.test')) + (Row 4 @('7', 'Email Owner', 'g05@x.test')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $g05; find = 'G05'; keyHeader = 'Door no' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: keyHeader with G05 matches that door exactly (not G050, not an e-mail)' ($script:lastExit -eq 0 -and $o -match 'Ground Owner' -and $o -notmatch 'Other Ground' -and $o -notmatch 'Email Owner')
     # Codex #11 r2: a group label that is a prefix of the header ("Unit" over "Unit no") still makes the column grouped.
     $pre = Join-Path $docs 'Prefix group.xlsx'
     New-Book $pre ((Row 1 @('Unit', 'Owner')) + (Row 2 @('Unit no', 'Name', 'Phone')) + (Row 3 @('41', 'Prefix Owner', '0821')))
