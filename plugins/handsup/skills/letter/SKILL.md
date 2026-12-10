@@ -17,6 +17,8 @@ From the request, or with one short pop-up if something essential is missing:
 
 Do not ask for anything you can already see in the request.
 
+When the letter is to the owner (or resident) of a numbered erf, unit or door ("the owner of 305"), look them up in the resident register as `CLAUDE.md` says (Resident details) and address the letter to the name the register gives, with the number. If the lookup finds no row, or more than one owner, say so and ask; never guess a name. If the owner is the developer or a company, say so in one line, since the occupier may be a tenant.
+
 ## 2. Find and check the rule (warnings and notices)
 1. Before relying on a rules document, compare the LastWriteTime of its `pdf` and `docx` with `handsup.json`. If either changed or is missing, do not cite that document: say in one line that it changed and that /handsup:setup confirms the new version, then carry on.
 2. Search `rules\*.md` with Grep, and read the PDFs directly, for the topic's words (noise, music, pets, parking, speed, building, refuse ...).

@@ -416,6 +416,50 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = 'Register.xlsx'; find = '12' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup rejects a relative register path (exit 2)' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: path must be a full path')
+
+    # 0.3.3: a sectional scheme numbers units or doors, not erven. With no keyHeader, a sheet's key column is the
+    # first of Erf, Unit, Unit no, Door, Door no, Section, Section no, Stand that it has.
+    function New-Book([string]$file, [string]$rowsXml) {
+        $sx = '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + $rowsXml + '</sheetData></worksheet>'
+        New-Zip $file ([ordered]@{
+            '[Content_Types].xml' = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>'
+            '_rels/.rels' = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
+            'xl/workbook.xml' = '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Units" sheetId="1" r:id="rId1"/></sheets></workbook>'
+            'xl/_rels/workbook.xml.rels' = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
+            'xl/worksheets/sheet1.xml' = $sx })
+    }
+    function Cell([string]$ref, [string]$v) { if ($v -match '^[0-9]+$') { "<c r=`"$ref`"><v>$v</v></c>" } else { "<c r=`"$ref`" t=`"inlineStr`"><is><t>$v</t></is></c>" } }
+    function Row([int]$n, [string[]]$vals) { $cols = 'ABCDEFGH'; '<row r="' + $n + '">' + (($vals | ForEach-Object -Begin { $i = 0 } -Process { Cell ($cols[$i++] + $n) $_ }) -join '') + '</row>' }
+    $units = Join-Path $docs 'Unit Owners.xlsx'
+    New-Book $units ((Row 1 @('Door no', 'Floor', 'Owner')) + (Row 2 @('305', '3', 'Ordiforce Ltd')) + (Row 3 @('3050', '30', 'Tenfold Trust')) + (Row 4 @('30', '0', 'Thirty Holdings')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: door 305 is found in the "Door no" column with no keyHeader, and only that row' ($script:lastExit -eq 0 -and $o -match 'Ordiforce' -and $o -notmatch 'Tenfold' -and $o -notmatch 'Thirty')
+    Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '30' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: door 30 matches its own row only (not floor 30 or door 3050)' ($script:lastExit -eq 0 -and $o -match 'Thirty' -and $o -notmatch 'Tenfold' -and $o -notmatch 'Ordiforce')
+    Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '999' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: an unknown door says no row has it, naming the key columns (exit 0)' ($script:lastExit -eq 0 -and $o -match "No row has number '999'" -and $o -match 'Door no')
+    Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '30'; keyHeader = 'Floor' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: a named keyHeader is the only column searched' ($script:lastExit -eq 0 -and $o -match 'Tenfold' -and $o -notmatch 'Thirty' -and $o -notmatch 'Ordiforce')
+    Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '305'; keyHeader = ("Door" + [string][char]1) }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3 rejects a control character in keyHeader (exit 2)' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: keyHeader must be')
+    $both = Join-Path $docs 'Erf and Unit.xlsx'
+    New-Book $both ((Row 1 @('Erf', 'Unit', 'Owner')) + (Row 2 @('7', '8', 'Erf Seven')) + (Row 3 @('8', '9', 'Erf Eight')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $both; find = '8' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: with both Erf and Unit columns, a number is an erf (Erf comes first)' ($script:lastExit -eq 0 -and $o -match 'Erf Eight' -and $o -notmatch 'Erf Seven')
+    $dup = Join-Path $docs 'Two Unit columns.xlsx'
+    New-Book $dup ((Row 1 @('Unit', 'Unit', 'Owner')) + (Row 2 @('5', '6', 'Fivesix Ltd')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $dup; find = '5' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: a number search on a sheet with two Unit columns fails, never guesses (nonzero exit)' ($script:lastExit -ne 0 -and $o -match 'cannot be told apart' -and $o -notmatch 'Fivesix')
+    Write-Req @{ script = 'xlsx-lookup'; path = $dup; find = 'Fivesix' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: a name search on that sheet still works' ($script:lastExit -eq 0 -and $o -match 'Fivesix')
 }
 
 # 4b. Install paths holding shell metacharacters (Codex PR #6 round 2, item 1). The shipped launcher never holds the
