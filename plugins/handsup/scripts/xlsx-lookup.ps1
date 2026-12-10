@@ -161,12 +161,28 @@ try {
     if ($rows.Count -eq 0) { continue }
     # The header is the widest all-text row among the first 10 sheet rows from the first used row
     # (registers often start with a title row). Blank rows count, as in Excel's UsedRange.
-    $hi = -1; $best = 0
+    # A cell holding a number, a code with digits (305A, G05, 1st, 2FA) or an email looks like data (Gemini #11 r4,
+    # Codex #12 r1). No rule can always tell a header from a row of text, so the choice is checked: if a row above
+    # the chosen header could also be the header (2+ cells, no plain number), or no row clearly is one, the result
+    # says so and Claude asks which row is the header (Codex #12 r2).
+    $hi = -1; $best = 0; $loose = @(); $lBest = 0; $lHi = -1
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
-      # A cell holding a number, a unit with letters (305A, G05) or an email is data, so its row is never the header (Gemini #11 r4, Codex #12 r1).
-      $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^[0-9.,-]+$' -or ($cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -and $cell -notmatch '^[0-9]+(st|nd|rd|th)$') -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
+      $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^[0-9.,-]+$' -or $cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
       if ($allText -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
+      $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^[0-9.,-]+$' })
+      if ($noNumber -and $vals.Count -ge 2) { $loose += $i; if ($vals.Count -gt $lBest) { $lBest = $vals.Count; $lHi = $i } }
+    }
+    $hdrDoubt = ''
+    if ($hi -lt 0 -and $lHi -ge 0) {
+      $hi = $lHi
+      $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$((@($rows[$hi].Keys | Sort-Object) | ForEach-Object { $rows[$hi][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
+    } elseif ($hi -ge 0) {
+      $earlier = @($loose | Where-Object { $_ -lt $hi })
+      if ($earlier.Count -gt 0) {
+        $eRow = $earlier[0]
+        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but row $($rowNum[$eRow]) above it could be the header: '$((@($rows[$eRow].Keys | Sort-Object) | ForEach-Object { $rows[$eRow][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
+      }
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
     # A group row just above the header (e.g. Resident | Co-Resident | Contractor) names the columns under it,
@@ -257,6 +273,7 @@ try {
         [void]$out.Add("Sheet: $label"); $shown = $true
         # Says which column the number was matched in, so it can be checked against the kind of number asked for.
         if ($keyed) { [void]$out.Add("(matched in column '$(& $keyLabel $keyCols[0])')") }
+        if ($hdrDoubt) { [void]$out.Add($hdrDoubt) }
         if ($keyed -and $oneLabel) { [void]$out.Add("(Title or group? The row above the header holds only '$oneLabel'. If it labels only some columns, the matched column may belong to it: confirm before using a name.)") }
       }
       $pairs = foreach ($k in ($cells.Keys | Sort-Object)) {

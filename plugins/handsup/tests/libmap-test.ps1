@@ -534,7 +534,20 @@ if ($lm.Success) {
     New-Book $ord ((Row 1 @('Unit', 'Owner', '@', '1st', '2nd')) + (Row 2 @('305', 'Ordinal Alice', 'a@x.test', 'Y', 'N')) + (Row 3 @('G05', 'Ordinal Bob', 'None', 'Y', 'N')))
     Write-Req @{ script = 'xlsx-lookup'; path = $ord; find = 'Alice' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a header with "@", "1st" and "2nd" stays the header, so a surname search finds row 2' ($script:lastExit -eq 0 -and $o -match 'Ordinal Alice' -and $o -match 'Unit: 305')
+    Check 'xlsx-lookup 0.3.4: a header with "@", "1st" and "2nd" is still taken as the header, flagged Header row?, and row 2 is found' ($script:lastExit -eq 0 -and $o -match 'Ordinal Alice' -and $o -match 'Unit: 305' -and $o -match 'Header row\? No row is clearly the header; row 1 was taken')
+    # Codex #12 r2: a data row of ordinals below the real header is data, never the header.
+    $ordd = Join-Path $docs 'Ordinal data.xlsx'
+    New-Book $ordd ((Row 1 @('Unit', 'Owner')) + (Row 2 @('1st', 'Unit', 'Ord Alice')) + (Row 3 @('2nd', '305', 'Ord Bob')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $ordd; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a wider row of ordinals is not the header, so 305 (an Owner value) is not taken as a unit' ($script:lastExit -eq 0 -and $o -notmatch 'Ord Bob')
+    # Codex #12 r2: a header with a code-like name (2FA) is passed over for a wider row of text, so the result says
+    # the row above could be the header.
+    $tfa = Join-Path $docs 'Code header.xlsx'
+    New-Book $tfa ((Row 1 @('Unit', 'Owner', '2FA')) + (Row 2 @('Ann', 'Smith', 'Yes', 'No')) + (Row 3 @('305', 'Carl Owner', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $tfa; find = 'Carl' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: when a row above the chosen header could be the header, the result says Header row? and names it' ($script:lastExit -eq 0 -and $o -match 'Carl Owner' -and $o -match "Header row\? Row 2 was taken as the header, but row 1 above it could be the header: 'Unit \| Owner \| 2FA'")
     $tit = Join-Path $docs 'Titled.xlsx'
     New-Book $tit ((Row 1 @('Owners list')) + (Row 2 @('Owner', 'Email', 'Unit')) + (Row 3 @('Titled Bob', 'b@x.test', '305')))
     Write-Req @{ script = 'xlsx-lookup'; path = $tit; find = '305' }
