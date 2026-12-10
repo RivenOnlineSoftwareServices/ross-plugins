@@ -200,7 +200,9 @@ try {
           if ($jv.Count -ge 2 -and @($jv | Where-Object { $cv = ([string]$_).Trim(); $cv -match '^(?=.*[0-9])[0-9.,-]+$' -or $cv -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' -or ($cv -match '^[+()0-9\s./-]+$' -and ($cv -replace '[^0-9]', '').Length -ge 4) }).Count -gt 0) { $dataAt = $j; break }
         }
       }
-      $others = @($loose | Where-Object { $_ -ne $hi -and ($_ -lt $hi -or $_ -lt $dataAt) })
+      # The row where the data starts is named too if it could be a header itself (no plain number: say
+      # Unit | Owner | contact@example.com), so an email or date cannot hide a header (Codex #13 r5).
+      $others = @($loose | Where-Object { $_ -ne $hi -and ($_ -lt $hi -or $_ -le $dataAt) })
       $parts = @(foreach ($eRow in $others) { "row $($rowNum[$eRow]) could also be the header: '$(& $rowText $eRow)'" })
       if ($taken) {
         $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$(& $rowText $hi)'$(if ($parts.Count -gt 0) { '; ' + ($parts -join '; ') }). Confirm which row is the header before using a name.)"

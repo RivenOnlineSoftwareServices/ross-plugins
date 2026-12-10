@@ -568,6 +568,10 @@ if ($lm.Success) {
     New-Book $gA ((Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Of Alice')))
     Write-Req @{ script = 'xlsx-lookup'; path = $gA; find = 'Of Alice' }; $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.5: the fingerprint window starts at the first used row' ($o -match 'top rows 3-12 fingerprint [0-9a-f]{12}')
+    $gB = Join-Path $docs 'Email header.xlsx'
+    New-Book $gB ((Row 1 @('Owners', 'Register', 'Active')) + (Row 2 @('Unit', 'Owner', 'contact@example.com')) + (Row 3 @('305', 'Em Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $gB; find = 'Em Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: a possible header holding an email is still named' ($o -match "row 2 could also be the header: 'Unit \| Owner \| contact@example.com'")
     # Gemini #12 final P3: a wrapped header cell keeps the Layout line on one line.
     $wrp = Join-Path $docs 'Wrapped layout.xlsx'
     New-Book $wrp ((Row 1 @("Door`nno", 'Owner')) + (Row 2 @('305', 'Wrapped Owner')))
