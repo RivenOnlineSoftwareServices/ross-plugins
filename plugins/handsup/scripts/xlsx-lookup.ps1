@@ -50,7 +50,8 @@ if ($true) {
     if ($d.keyHeader -isnot [string]) { Stop-Request 'keyHeader must be text' }
     $kh = [string]$d.keyHeader
     if ($kh.Length -gt 50 -or $kh -match '[\x00-\x1F\x7F-\x9F]') { Stop-Request 'keyHeader must be up to 50 characters with no control characters' }
-    $KeyHeader = $kh.Trim()
+    # Inner runs of spaces count as one, as in the headers ("Door  no" is "Door no").
+    $KeyHeader = ($kh -replace ' +', ' ').Trim()
     if (-not $KeyHeader) { Stop-Request 'keyHeader must not be blank' }
   }
   if ($d.PSObject.Properties.Name -contains 'max') {
@@ -168,9 +169,13 @@ try {
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
     # A group row just above the header (e.g. Resident | Co-Resident | Contractor) names the columns under it,
-    # so repeated headers read as "Resident Email", "Co-Resident Email". Used only if it has 2+ labels.
+    # so repeated headers read as "Resident Email", "Co-Resident Email". Used if it has 2+ labels, or one as below.
     $group = @{}
-    if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $rowNum[$hi] - 1 -and $rows[$hi - 1].Count -ge 2) {
+    # One label counts too when it starts right of the first header column (a "Postal Address" banner over only
+    # some columns): a sheet title starts at the left edge, a group banner does not (Gemini #11 r3).
+    $firstHdr = if ($header.Count -gt 0) { ($header.Keys | Measure-Object -Minimum).Minimum } else { 0 }
+    $banner = $hi -ge 1 -and ($rows[$hi - 1].Count -ge 2 -or ($rows[$hi - 1].Count -eq 1 -and @($rows[$hi - 1].Keys)[0] -gt $firstHdr))
+    if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $rowNum[$hi] - 1 -and $banner) {
       $labels = $rows[$hi - 1]; $current = ''
       $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
       for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = (([string]$labels[$k]) -replace '\s+', ' ').Trim() }; $group[$k] = $current }
@@ -203,7 +208,9 @@ try {
     $keyed = $isNumber -or [bool]$KeyHeader
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
     if ($keyed -and $keyCols.Count -eq 0) {
-      [void]$skipped.Add($label)
+      # Name the sheet's columns too, so the person can say which one holds the number (Gemini #11 r3).
+      $cols = @($header.Keys | Sort-Object | Select-Object -First 8 | ForEach-Object { & $keyLabel $_ })
+      [void]$skipped.Add("'$label' (its columns: $($cols -join ', ')$(if ($header.Count -gt 8) { ', ...' }))")
       # A keyHeader saved under the older naming ("Unit no" for "Unit no" under the group "Unit") no longer matches.
       # Never fall back to it silently (an ungrouped column could carry that name elsewhere): name the grouped
       # column it may have meant, so the person can confirm it and the new name is saved (Codex #11 r9).
@@ -244,7 +251,7 @@ try {
   }
   $out | ForEach-Object { Write-Output $_ }
   if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown. Search for something more specific before relying on this list.)" }
-  if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $(($skipped | ForEach-Object { "'$_'" }) -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
+  if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $($skipped -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
   foreach ($h in $hints) { Write-Output "Not the same name: $h" }
   if ($unreadable.Count -gt 0) { Write-Output "Could not read: $(($unreadable | ForEach-Object { "'$_'" }) -join ', '). These sheets were not searched, so the result above may be incomplete." }
   if ($printed -eq 0) {

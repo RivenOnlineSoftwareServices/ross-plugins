@@ -490,6 +490,18 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $alnum; find = '305A' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: 305A with no keyHeader matches door 305A only (not 305AB, not the e-mail 305a@)' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -notmatch 'Beta Owner' -and $o -notmatch 'Gamma Owner')
+    # Gemini #11 r3: a one-cell banner over only some columns ("Postal Address" over Unit) is a group, but a
+    # one-cell title at the left edge is not.
+    $ban = Join-Path $docs 'Banner.xlsx'
+    New-Book $ban (('<row r="1">' + (Cell 'C1' 'Postal Address') + '</row>') + (Row 2 @('Owner', 'Email', 'Unit', 'Street')) + (Row 3 @('Banner Alice', 'a@x.test', '305', 'Main')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: a one-cell "Postal Address" banner over Unit makes it grouped, so 305 is not found there' ($o -notmatch 'Banner Alice')
+    $tit = Join-Path $docs 'Titled.xlsx'
+    New-Book $tit ((Row 1 @('Owners list')) + (Row 2 @('Owner', 'Email', 'Unit')) + (Row 3 @('Titled Bob', 'b@x.test', '305')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $tit; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: a one-cell title at the left edge is not a group, so 305 is found under Unit' ($script:lastExit -eq 0 -and $o -match 'Titled Bob')
     # Gemini #11 r2: keyHeader "Unit" names only an ungrouped Unit column, never "Postal Address Unit".
     Write-Req @{ script = 'xlsx-lookup'; path = $grp; find = '305'; keyHeader = 'Unit' }
     $o = Run-Command $lookup 'powershell'
