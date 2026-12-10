@@ -19,8 +19,17 @@ $req = Read-HandsUpRequest 'library-map'
 if (-not $req.Ok) { "REQUEST ERROR: $($req.Error)"; exit 2 }
 $lib = [string]$req.Data.library
 if (-not (Test-RequestPath $lib)) { 'REQUEST ERROR: library must be a full path to the library folder'; exit 2 }
+# Canonical form first ("." and ".." resolved, "/" turned to "\"), so the folder
+# names cut from FullName below line up (0.3.1, finder item 7).
+try { $lib = [IO.Path]::GetFullPath($lib) } catch { 'REQUEST ERROR: library must be a full path to the library folder'; exit 2 }
 $lib = $lib.TrimEnd('\')
 if ($lib -match '^[A-Za-z]:$') { $lib += '\' }
+# The folder names below are cut from each child's FullName, so the prefix is taken from the
+# file system's own spelling of the library (a trailing dot or space, a short name), never
+# from the request's text (Gemini PR #7 class sweep B11).
+$it0 = Get-Item -LiteralPath $lib -Force -ErrorAction SilentlyContinue
+if ($it0 -and $it0.PSIsContainer) { $lib = $it0.FullName; if ($lib -notmatch '^[A-Za-z]:\\$') { $lib = $lib.TrimEnd('\') } }
+$pre = if ($lib.EndsWith('\')) { $lib } else { $lib + '\' }
 $ErrorActionPreference = 'Continue'
 $t0 = Get-Date; $maxFolders = 400; $maxSeconds = 30; $maxDepth = 3
 $queue = New-Object System.Collections.Queue
@@ -50,7 +59,7 @@ while ($queue.Count -gt 0) {
   if ($err) { $unread++; $rows.Add([pscustomobject]@{ Folder = $f.Rel; Files = ''; Types = 'could not be read'; Newest = '' }); continue }
   $files = @($kids | Where-Object { -not $_.PSIsContainer })
   foreach ($d in @($kids | Where-Object { $_.PSIsContainer })) {
-    $rel = $d.FullName.Substring($lib.Length).TrimStart('\')
+    $rel = if ($d.FullName.StartsWith($pre, [StringComparison]::OrdinalIgnoreCase)) { $d.FullName.Substring($pre.Length) } else { $d.Name }
     if ($d.LinkType) { $links++; $rows.Add([pscustomobject]@{ Folder = $rel; Files = ''; Types = 'link to another place, not followed'; Newest = '' }); continue }
     if ($f.Depth -lt $maxDepth) { $queue.Enqueue([pscustomobject]@{ Path = $d.FullName; Rel = $rel; Depth = $f.Depth + 1 }) } else { $deeper++ }
   }

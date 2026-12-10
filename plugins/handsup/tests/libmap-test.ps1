@@ -154,6 +154,12 @@ Check 'library-map: archive not looked into' ($o -match 'archive, not looked int
 Check 'library-map: no file name in the output' ($o -notmatch 'Smith' -and $o -notmatch '8001015009087')
 Check 'library-map: no part of a file name as a type' ($o -notmatch 'Jones' -and $o -notmatch 'Unit12' -and $o -notmatch 'Brown' -and $o -notmatch '(?i)maria' -and $o -notmatch '12345' -and $o -match 'other 4')
 Check 'library-map: folder names sit between the markers' ($o -match '(?s)BEGIN FOLDER NAMES.*\bA\b.*END FOLDER NAMES')
+# 0.3.1 (finder item 7): a library path with a '..' step or a trailing '/' lists the same names, none cut short.
+$libName = Split-Path $lib -Leaf
+foreach ($alt in @(($lib + '/'), (Join-Path $lib ('A\..\..\' + $libName)))) {
+    $o = Scan $alt
+    Check "library-map: library given as '$alt' lists whole folder names" ($script:lastExit -eq 0 -and $o -match '(?m)^A\\jx\s' -and $o -match 'A\\\.hid\\B' -and $o -notmatch '(?m)^\\')
+}
 
 # A library that is itself a link, or sits under a linked folder, is refused.
 cmd /c mklink /J (Join-Path $Root 'rootlink') $lib | Out-Null
@@ -198,6 +204,11 @@ Write-Req @{ script = 'docx-to-text'; library = $lib }
 Check-Rejected 'a request written for another script' 'library-map' 'different script'
 Write-Req @{ script = 'library-map'; library = 'lib\relative' }
 Check-Rejected 'a relative library path' 'library-map' 'library must be a full path'
+# Gemini PR #7 class sweep B10: a device or long-path prefix is refused; a forward-slash share is a full path.
+Write-Req @{ script = 'library-map'; library = ('\\?\' + $lib) }
+Check-Rejected 'a "\\?\" library path' 'library-map' 'library must be a full path'
+Write-Req @{ script = 'library-map'; library = '\\.\PhysicalDrive0' }
+Check-Rejected 'a device path' 'library-map' 'library must be a full path'
 Write-Req @{ script = 'library-map'; library = ($lib + [string][char]1 + "x") }
 Check-Rejected 'a library path with a control character' 'library-map' 'library must be a full path'
 Write-Req @{ script = 'library-map' }
@@ -239,6 +250,9 @@ New-Item -ItemType Directory -Force $cfLib | Out-Null
 Set-Content (Join-Path $cfLib 'new file.txt') 'x'
 Set-Content (Join-Path $cfLib 'mid file.txt') 'x'
 (Get-Item (Join-Path $cfLib 'mid file.txt')).LastWriteTime = (Get-Date).AddDays(-10)
+# 0.3.1 (finder item 8): a 5-day-old file tells the default 7 apart from a rounded 2.5 (2 or 3 days).
+Set-Content (Join-Path $cfLib 'five file.txt') 'x'
+(Get-Item (Join-Path $cfLib 'five file.txt')).LastWriteTime = (Get-Date).AddDays(-5)
 Set-Content (Join-Path $cfLib 'old file.txt') 'x'
 (Get-Item (Join-Path $cfLib 'old file.txt')).LastWriteTime = (Get-Date).AddDays(-40)
 Set-Content (Join-Path $cfLib '~$temp.docx') 'x'
@@ -266,7 +280,7 @@ Check 'changed-files: changedFilesDays 0 is OFF, exit 0, no list' ($script:lastE
 foreach ($bad in @(99, -3, 'seven', 2.5)) {
     Write-Ws $cfLib @{ changedFilesDays = $bad }
     $o = Run-Script 'changed-files' $wsDir
-    Check "changed-files: changedFilesDays '$bad' is invalid, the default 7 is used (lists new, not the 10-day-old file), exit 0" ($script:lastExit -eq 0 -and $o -match 'new file' -and $o -notmatch 'mid file' -and $o -match 'last 7 days|new file')
+    Check "changed-files: changedFilesDays '$bad' is invalid, the default 7 is used (lists new and the 5-day-old file, not the 10-day-old file), exit 0" ($script:lastExit -eq 0 -and $o -match 'new file' -and $o -match 'five file' -and $o -notmatch 'mid file')
 }
 Write-Ws (Join-Path $Root 'no such library') @{}
 $o = Run-Script 'changed-files' $wsDir
@@ -444,10 +458,10 @@ function New-Install([string]$pf, [string]$version, [string]$body, [string]$name
     [IO.File]::WriteAllText((Join-Path $sd "$name.ps1"), $body, (New-Object Text.UTF8Encoding $false))
     return $inst
 }
-function Test-Launch([string]$what, [string]$pf, [string]$expectOut, [int]$expectExit, [string]$notOut = $null) {
+function Test-Launch([string]$what, [string]$pf, [string]$expectOut, [int]$expectExit, [string]$notOut = $null, [string]$cwd = $null) {
     foreach ($sh in $shells) {
         $script:Root = $pf
-        $o = Run-Command (Launcher 'library-map') $sh
+        $o = if ($cwd) { Run-Command (Launcher 'library-map') $sh $cwd } else { Run-Command (Launcher 'library-map') $sh }
         $script:Root = $savedRoot
         $okOut = ($o -match $expectOut) -and (-not $notOut -or $o -notmatch $notOut)
         Check "launcher ($sh): $what -> exit $expectExit" ($script:lastExit -eq $expectExit -and $okOut)
@@ -522,7 +536,37 @@ Test-Launch 'two user entries (ambiguous)' $pf 'LAUNCH ERROR: \S.{5,}' 92 'RAN'
 $pf = New-Profile 'relative'
 [void](New-Install $pf '0.2.3' (& $ran '0.2.3' 0))
 Set-InstallRecord $pf @(@{ scope = 'user'; installPath = '.claude\plugins\cache\ross\handsup\0.2.3'; version = '0.2.3' })
-Test-Launch 'a relative installPath' $pf 'LAUNCH ERROR: installPath is not a drive path' 92 'RAN'
+# Run from the profile folder, the relative path resolves into the real cache, where a runnable copy sits: stage 1
+# passes it on (it is inside the cache) and stage 2 refuses any installPath that is not a drive path, so nothing runs.
+Test-Launch 'a relative installPath from the profile folder (a runnable copy at that path): stage 2 refuses, nothing runs' $pf 'LAUNCH ERROR: installPath is not a drive path' 92 'RAN' $pf
+# 0.3.1 (finder item 8): the same relative installPath from another folder that holds the same relative tree
+# resolves outside the profile's cache, so stage 1 refuses it (93) and the other folder's copy never runs.
+$otherCwd = Join-Path $savedRoot 'prof-relative-cwd'
+[void](New-Install $otherCwd '0.2.3' (& $ran 'EVIL' 0))
+Test-Launch 'a relative installPath, run from a folder that is not the profile' $pf 'LAUNCH ERROR: outside' 93 'RAN|EVIL' $otherCwd
+# 0.3.1 (Codex PR #6 round 6, finding 2): the missing or ambiguous user install gets a plain instruction, not a .NET error.
+foreach ($t in @('noentry', 'projonly', 'twouser')) {
+    $pf = Join-Path $savedRoot "prof-$t"
+    if ($t -eq 'noentry') { Set-InstallRecord $pf $null }
+    if ($t -eq 'projonly') { Set-InstallRecord $pf @(@{ scope = 'project'; installPath = (Join-Path $pf '.claude\plugins\cache\ross\handsup\0.2.3'); version = '0.2.3' }) }
+    if ($t -eq 'twouser') { Set-InstallRecord $pf @(@{ scope = 'user'; installPath = (Join-Path $pf '.claude\plugins\cache\ross\handsup\0.2.3'); version = '0.2.3' }, @{ scope = 'user'; installPath = (Join-Path $pf '.claude\plugins\cache\ross\handsup\0.2.4'); version = '0.2.4' }) }
+    Test-Launch "$t gives the install instruction" $pf 'LAUNCH ERROR: install HandsUp once, for the user' 92 'RAN|legal form'
+}
+# 0.3.1 (finder item 4): a stage 2 that ends without an exit code gives 96, never a false 0.
+$pf = New-Profile 'noexit'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
+[IO.File]::WriteAllText((Join-Path $b 'scripts\run.ps1'), "'STAGE2 RAN'", (New-Object Text.UTF8Encoding $false))
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+Test-Launch 'stage 2 sets no exit code: 96' $pf 'STAGE2 RAN' 96
+# 0.3.1 (finder item 3): a profile path ending in a slash still finds the install, and the cache root with a slash is refused.
+$pf = New-Profile 'slash'
+$b = New-Install $pf '0.2.3' (& $ran '0.2.3' 4)
+Set-InstallRecord $pf @(@{ scope = 'user'; installPath = $b; version = '0.2.3' })
+Test-Launch 'USERPROFILE ending in a backslash still runs the install' ($pf + '\') 'RAN 0.2.3' 4
+foreach ($tail in @('\', '/')) {
+    Set-InstallRecord $pf @(@{ scope = 'user'; installPath = ((Join-Path $pf '.claude\plugins\cache\ross\handsup') + $tail); version = '0.2.3' })
+    Test-Launch "the cache root itself with a trailing '$tail' is refused" $pf 'LAUNCH ERROR: outside' 93 'RAN'
+}
 # Outside the cache root: a sibling folder, a parent, a '..' escape, an unrelated folder, the root itself.
 $pf = New-Profile 'outside'
 $good = New-Install $pf '0.2.3' (& $ran '0.2.3' 0)
@@ -553,7 +597,9 @@ Test-Launch 'the plugin cache folder does not exist (run.ps1 not found)' $pf 'LA
 # Stage 1 stays small enough for a skill edit (the pop-up limit), and every shipped command is one -EncodedCommand.
 foreach ($n in @('library-map', 'changed-files', 'docx-to-text', 'new-letter', 'xlsx-lookup')) {
     $len = ((Launcher $n) -split ' ')[-1].Length
-    Check "stage-1 command for $n is at most 1200 base64 characters (it is $len)" ($len -le 1200)
+    # 1400 (was 1200 to 0.3.0): 0.3.1 adds the install instruction, the slash-proof paths and the 96 preset. A command
+    # changes in a skill as a delete round then an insert round, so one pop-up holds one command twice, under the 4000 limit.
+    Check "stage-1 command for $n is at most 1400 base64 characters (it is $len)" ($len -le 1400)
 }
 # An unknown name, or a name that tries to leave scripts\, fails closed in stage 2 and runs nothing, in each shell.
 $pf = New-Profile 'unknown'
@@ -604,6 +650,18 @@ Check 'sweep checker: the fixed command passes' (Test-FixedCommand $okCmd)
 foreach ($neg in @(($okCmd + " 'C:\evil'"), ($okCmd + ' C:\evil'), ($okCmd + ' evil'), ($okCmd + ' -Verbose'), ($okCmd + ' -Path x'), ($okCmd + '; calc'), ($okCmd + ' | more'), ('echo hi; ' + $okCmd), (Launcher 'other-script'), ($okCmd -replace 'EncodedCommand d', 'EncodedCommand e'),($okCmd -replace 'Bypass', 'Bypass -Foo'), ($okCmd + (' ' + [char]10 + 'x')))) {
     Check "sweep checker rejects: $neg" (-not (Test-FixedCommand $neg))
 }
+# 0.3.1 (finder item 8): a fenced shell block with a <placeholder> asks Claude to type an input into a command line.
+function Get-FencedPlaceholder([string]$t) {
+    foreach ($m in [regex]::Matches($t, '(?ims)^[ \t]*```[ \t]*(powershell|pwsh|ps1|bash|sh|shell|cmd|console)[ \t]*\r?\n(.*?)^[ \t]*```')) {
+        $ph = [regex]::Match($m.Groups[2].Value, '<[A-Za-z][^<>\r\n]*>')
+        if ($ph.Success) { "$($m.Groups[1].Value): $($ph.Value)" }
+    }
+}
+$fence = [string][char]96 * 3
+Check 'sweep checker: a fenced powershell block with <library> is caught' (@(Get-FencedPlaceholder ("x`n${fence}powershell`r`n& run '<library>'`r`n${fence}`n")).Count -eq 1)
+Check 'sweep checker: a fenced bash block with <file> is caught' (@(Get-FencedPlaceholder ("${fence}bash`ncat <file>`n${fence}")).Count -eq 1)
+Check 'sweep checker: a fenced PowerShell (capitalised) block with <library> is caught' (@(Get-FencedPlaceholder ("${fence}PowerShell`nrun <library>`n${fence}")).Count -eq 1)
+Check 'sweep checker: a fenced text block with <name> is not a command' (@(Get-FencedPlaceholder ("${fence}text`nDear <name>`n${fence}")).Count -eq 0)
 foreach ($f in $texts) {
     $t = Get-Content -LiteralPath $f -Raw -Encoding UTF8
     # Every inline code span that holds a command or a script name must be exactly one fixed command.
@@ -614,6 +672,7 @@ foreach ($f in $texts) {
     # A command outside a code span (or a fenced block) is not a fixed command either.
     $rest = [regex]::Replace($t, '`([^`\r\n]+)`', '')
     foreach ($m in [regex]::Matches($rest, '(?m)^.*(\.ps1|powershell -).*$')) { $bad += "$(Split-Path $f -Leaf) (outside a code span): $($m.Value.Trim())" }
+    foreach ($x in (Get-FencedPlaceholder $t)) { $bad += "$(Split-Path $f -Leaf) (fenced block with a placeholder): $x" }
     if ($t -match '\$lib\s*=\s*''<library>''' -or $t -match 'double every single quote' -or $t -match ('double every [' + $quoteChars + ']')) { $bad += "$(Split-Path $f -Leaf): inline quoting advice or inline library path" }
 }
 Check "no SKILL.md or template puts an input in a command line ($($bad.Count) found: $($bad -join ' || '))" ($bad.Count -eq 0)
