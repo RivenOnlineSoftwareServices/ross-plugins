@@ -574,12 +574,19 @@ if ($lm.Success) {
     $grpRows = (('<row r="1">' + (Cell 'A1' 'Owner') + (Cell 'C1' 'Postal Address') + '</row>')) + (Row 2 @('Name', 'Email', 'Unit', 'Street', 'Code')) + (Row 3 @('Merge Ann', 'm@x.test', '305', 'Main', '7700'))
     New-Book $mA $grpRows -merges @{ 1 = @('C1:D1') }
     New-Book $mB $grpRows -merges @{ 1 = @('C1:E1') }
-    New-Book $mV ((('<row r="1">' + (Cell 'C1' 'Postal Address') + '</row>')) + (Row 2 @('Owner', 'Email', 'Unit', 'Street')) + (Row 3 @('Down Ann', 'd@x.test', '305', 'Main'))) -merges @{ 1 = @('C1:C2') }
+    # A real merge down keeps its value in the top cell only, so C2 is empty.
+    New-Book $mV ((('<row r="1">' + (Cell 'C1' 'Postal Address') + '</row>')) + (('<row r="2">' + (Cell 'A2' 'Owner') + (Cell 'B2' 'Email') + (Cell 'D2' 'Street') + '</row>')) + (('<row r="3">' + (Cell 'A3' 'Down Ann') + (Cell 'B3' 'd@x.test') + (Cell 'D3' 'Main') + '</row>'))) -merges @{ 1 = @('C1:C2') }
     Write-Req @{ script = 'xlsx-lookup'; path = $mA; find = 'Merge' }; $la = & $layOf (Run-Command $lookup 'powershell')
     Write-Req @{ script = 'xlsx-lookup'; path = $mB; find = 'Merge' }; $lb = & $layOf (Run-Command $lookup 'powershell')
     Check 'xlsx-lookup 0.3.4: a group row merged C-D or C-E gives two different Layout lines that name the range' ($la -match 'merged cells: C1:D1' -and $lb -match 'merged cells: C1:E1' -and $la -ne $lb)
     Write-Req @{ script = 'xlsx-lookup'; path = $mV; find = 'Down' }; $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.4: a label merged down (C1:C2) is listed in the Layout line and flagged' ($o -match 'Down Ann' -and $o -match 'merged cells: C1:C2' -and $o -match "Check sheet 'Sheet1': \(Title or group\?")
+    # Codex #12 r9: merges are matched by worksheet row: with the header on row 10 after blank rows, a merge on
+    # row 9 (blank) is listed and one on row 5 is not.
+    $sp = Join-Path $docs 'Sparse rows.xlsx'
+    New-Book $sp ((Row 1 @('Owners list')) + (Row 10 @('Unit', 'Owner')) + (Row 11 @('305', 'Sparse Owner'))) -merges @{ 1 = @('A5:B5', 'A9:B9') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $sp; find = '305' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: by worksheet row, a merge on the blank row above the header is listed and one further up is not' ($o -match 'Sparse Owner' -and $o -match 'merged cells: A9:B9' -and $o -notmatch 'A5:B5')
     $orig = Join-Path $docs 'Original column.xlsx'
     New-Book $orig ((Row 1 @('Unit', "Owner's name")) + (Row 2 @('305', 'Moved Owner')))
     Write-Req @{ script = 'xlsx-lookup'; path = $orig; find = '305' }; $lo = & $layOf (Run-Command $lookup 'powershell')

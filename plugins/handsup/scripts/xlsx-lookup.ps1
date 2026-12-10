@@ -261,7 +261,8 @@ try {
       elseif ($above -and $rows[$hi - 1].Count -eq 1) { $lay += "; row $($rowNum[$hi - 1]) holds only $(& $cellsOf ($hi - 1))" }
       # Every merged range that touches the header row or the row above it, exactly as the file has it (across,
       # down or both), so a changed merge changes the line (Codex #12 r8).
-      $top = if ($hi -ge 1) { $rowNum[$hi - 1] } else { $rowNum[$hi] }; $bot = $rowNum[$hi]
+      # By worksheet row: the header's own row and the one directly above it, blank or not (Codex #12 r9).
+      $bot = [int]$rowNum[$hi]; $top = $bot - 1
       $mrefs = @(foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
         $ref = [string]$mc.GetAttribute('ref'); $ends = $ref.Split(':')
         $r1 = [int]($ends[0] -replace '[A-Za-z]', ''); $r2 = [int]($ends[$ends.Count - 1] -replace '[A-Za-z]', '')
