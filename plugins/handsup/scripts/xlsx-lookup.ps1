@@ -92,7 +92,7 @@ function Read-Xml($zip, [string]$name) {
 # Column letters of a cell reference (B12 -> B) as a number (A=1).
 function Get-ColNumber([string]$ref) {
   $n = 0
-  foreach ($ch in ($ref -replace '[0-9]', '').ToUpper().ToCharArray()) { $n = $n * 26 + ([int]$ch - 64) }
+  foreach ($ch in ($ref -replace '[^A-Za-z]', '').ToUpper().ToCharArray()) { $n = $n * 26 + ([int]$ch - 64) }
   return $n
 }
 
@@ -153,18 +153,24 @@ try {
     # header and group rows are chosen by the same physical-row rule as xlsx-update.ps1.
     $rows = New-Object System.Collections.ArrayList
     $rowNum = New-Object System.Collections.ArrayList
+    # A row or cell with no usable r attribute is the next one in order: r is optional in the file format
+    # (Gemini finder on #14 1e8fe375).
+    $curRow = 0
     foreach ($row in $sd.SelectNodes('/s:worksheet/s:sheetData/s:row', $sns)) {
-      $cells = @{}
+      $cells = @{}; $curCol = 0; $rn = 0
+      if ([int]::TryParse([string]$row.GetAttribute('r'), [ref]$rn) -and $rn -gt 0) { $curRow = $rn } else { $curRow++ }
       foreach ($c in $row.SelectNodes('s:c', $sns)) {
+        $cn = Get-ColNumber $c.GetAttribute('r'); if ($cn -gt 0) { $curCol = $cn } else { $curCol++ }
         $v = $c.SelectSingleNode('s:v', $sns)
         $type = $c.GetAttribute('t')
-        $text = if ($type -eq 's' -and $null -ne $v) { $shared[[int]$v.InnerText] }
+        $si = 0
+        $text = if ($type -eq 's' -and $null -ne $v) { if ([int]::TryParse(([string]$v.InnerText).Trim(), [ref]$si) -and $si -ge 0 -and $si -lt @($shared).Count) { $shared[$si] } else { '' } }
                 elseif ($type -eq 'inlineStr') { (($c.SelectNodes('.//s:t', $sns) | ForEach-Object { $_.InnerText }) -join '') }
                 elseif ($null -ne $v) { $v.InnerText } else { '' }
         # A cell holding only spaces is empty, as a cleared cell is (Gemini final pass on #13).
-        if ($text.Trim() -ne '') { $cells[(Get-ColNumber $c.GetAttribute('r'))] = $text }
+        if (([string]$text).Trim() -ne '') { $cells[$curCol] = $text }
       }
-      if ($cells.Count -gt 0) { [void]$rows.Add($cells); [void]$rowNum.Add([int]$row.GetAttribute('r')) }
+      if ($cells.Count -gt 0) { [void]$rows.Add($cells); [void]$rowNum.Add($curRow) }
     }
     if ($rows.Count -eq 0) { continue }
     # The header is the widest all-text row among the first 10 sheet rows from the first used row
@@ -173,7 +179,7 @@ try {
     # Codex #12 r1). No rule can always tell a header from a row of text, so the choice is checked: if a row above
     # the chosen header could also be the header (2+ cells, no plain number), or no row clearly is one, the result
     # says so and Claude asks which row is the header (Codex #12 r2).
-    $hi = -1; $best = 0; $loose = @(); $lBest = 0; $lHi = -1
+    $hi = -1; $best = 0; $loose = @(); $lBest = 0; $lHi = -1; $winRows = @()
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
       $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^(?=.*[0-9])[0-9.,-]+$' -or $cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
@@ -181,43 +187,102 @@ try {
       if ($allText -and $vals.Count -ge 2 -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
       $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^(?=.*[0-9])[0-9.,-]+$' })
       if ($noNumber -and $vals.Count -ge 2) { $loose += $i; if ($vals.Count -gt $lBest) { $lBest = $vals.Count; $lHi = $i } }
+      $winRows += $i
     }
     $hdrDoubt = ''; $taken = $false
     if ($hi -lt 0 -and $lHi -ge 0) { $hi = $lHi; $taken = $true }
+    # The window: the first 10 sheet rows from the first used one, and always the first row after the header, even
+    # past the tenth (a sub-header there is named and fingerprinted like any other row; Gemini finder on #14 aa9a5c0f).
+    $winEnd = [int]$rowNum[0] + 9
+    if ($hi -ge 0 -and $hi + 1 -lt $rows.Count -and [int]$rowNum[$hi + 1] -gt $winEnd) { $winEnd = [int]$rowNum[$hi + 1]; $winRows += ($hi + 1) }
+    $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
+    # A group row just above the header (e.g. Resident | Co-Resident | Contractor) names the columns under it,
+    # so repeated headers read as "Resident Email", "Co-Resident Email". Used if it has 2+ labels; one label, see below.
+    $group = @{}
+    # Every merged range as row/column bounds ($ of an absolute ref ignored; a ref with no row skipped).
+    $merges = @(foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
+      $ref = [string]$mc.GetAttribute('ref'); $ends = $ref.Split(':')
+      $s1 = $ends[0] -replace '[^0-9]', ''; $s2 = $ends[$ends.Count - 1] -replace '[^0-9]', ''
+      if ($s1 -eq '' -or $s2 -eq '') { continue }
+      $c1 = Get-ColNumber $ends[0]; $c2 = Get-ColNumber $ends[$ends.Count - 1]
+      [pscustomobject]@{ Ref = $ref.ToUpper(); R1 = [math]::Min([int]$s1, [int]$s2); R2 = [math]::Max([int]$s1, [int]$s2); C1 = [math]::Min($c1, $c2); C2 = [math]::Max($c1, $c2) }
+    })
+    # The labels on the sheet row just above the header: its own cells, plus the text of any range merged DOWN
+    # onto it from a row higher up (Excel keeps a merge's text in its top-left cell only), so a group or title
+    # merged over two rows is not lost (Gemini finder on #13 bf468265).
+    # $labelCells: each cell ("row,column") whose text was read as one of these labels (shown on the Layout line).
+    $labels = @{}; $mEnd = @{}; $aboveRow = 0; $labelCells = @{}
+    if ($hi -ge 0) {
+      $aboveRow = [int]$rowNum[$hi] - 1
+      if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $aboveRow) { foreach ($k in $rows[$hi - 1].Keys) { $labels[$k] = $rows[$hi - 1][$k]; $labelCells["$aboveRow,$k"] = $true } }
+      foreach ($m in $merges) {
+        if ($m.R1 -le $aboveRow -and $m.R2 -ge $aboveRow) {
+          $ti = $rowNum.IndexOf($m.R1)
+          if ($ti -ge 0 -and $rows[$ti].ContainsKey($m.C1)) { if (-not $labels.ContainsKey($m.C1)) { $labels[$m.C1] = $rows[$ti][$m.C1]; $labelCells["$($m.R1),$($m.C1)"] = $true }; $mEnd[$m.C1] = $m.C2 }
+        }
+      }
+    }
     $rowText = { param($r) (@($rows[$r].Keys | Sort-Object) | ForEach-Object { ([string]$rows[$r][$_]) -replace '\s+', ' ' }) -join ' | ' }
     if ($hi -lt 0) {
-      $hdrDoubt = "(Header row? No header row was found; the rows were read without column names. Confirm the layout before using a name.)"
+      $hdrDoubt = "(Header row? No header row was found; this sheet cannot be read reliably by column. Confirm that it holds no row to use before using a name; if it does, the layout is wrong.)"
     } else {
-      # EVERY other row in the first 10 that could be the header (2+ cells, no plain number) is named, above or
+      # EVERY other row in the window that could be the header (2+ cells, no plain number) is named, above or
       # below the one taken, wherever the data seems to start: no rule tells a header from a row of text, so none is
       # guessed (Gemini and Codex on #12; Codex #13 r1, r5, r6; Gemini final pass on #13). It may over-ask; the
       # person confirms once per fingerprint.
+      # A row read as labels above the header is still named here: it may be the real header (tests 0.3.4), so it is
+      # asked about twice rather than not at all (Gemini finder on #14 aa9a5c0f, answered by design).
       $others = @($loose | Where-Object { $_ -ne $hi })
       # Named by number only, never quoted: a resident's row may be among them, and the fingerprint already changes
       # if any of them does (Codex #13 r6).
       $parts = @(foreach ($eRow in $others) { "row $($rowNum[$eRow]) could also be the header" })
       if ($taken) {
-        $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$(& $rowText $hi)'$(if ($parts.Count -gt 0) { '; ' + ($parts -join '; ') }). Confirm which row is the header before using a name.)"
+        $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$(& $rowText $hi)'$(if ($parts.Count -gt 0) { '; ' + ($parts -join '; ') }). Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)"
       } elseif ($parts.Count -gt 0) {
-        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but $($parts -join '; '). Confirm which row is the header before using a name.)"
+        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but $($parts -join '; '). Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)"
       }
     }
-    $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
-    # A group row just above the header (e.g. Resident | Co-Resident | Contractor) names the columns under it,
-    # so repeated headers read as "Resident Email", "Co-Resident Email". Used if it has 2+ labels; one label, see below.
-    $group = @{}
-    $above = $hi -ge 1 -and $rowNum[$hi - 1] -eq $rowNum[$hi] - 1
-    if ($above -and $rows[$hi - 1].Count -ge 2) {
-      $labels = $rows[$hi - 1]; $current = ''
-      $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
-      for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = (([string]$labels[$k]) -replace '\s+', ' ').Trim() }; $group[$k] = $current }
+    $above = $labels.Count -gt 0
+    if ($labels.Count -ge 2) {
+      # A merged label covers its merged columns and no more; an unmerged one runs on to the next label as
+      # before (Gemini finder on #13 bf468265).
+      $current = ''; $stopAt = 0
+      $maxCol = (@($header.Keys) + @($labels.Keys) + @($mEnd.Values) | Measure-Object -Maximum).Maximum
+      for ($k = 1; $k -le $maxCol; $k++) {
+        if ($labels.ContainsKey($k)) { $current = (([string]$labels[$k]) -replace '\s+', ' ').Trim(); $stopAt = if ($mEnd.ContainsKey($k)) { $mEnd[$k] } else { 0 } }
+        $group[$k] = $current
+        if ($stopAt -gt 0 -and $k -ge $stopAt) { $current = ''; $stopAt = 0 }
+      }
     }
     # ONE label right above the header is never used as a group: it could be the sheet's title or a group over
     # some columns, and neither its position nor a merge (made before a column was added, say) settles which.
     # The sheet is always flagged Title or group? and Claude asks, merged across the header or not
     # (Gemini #11 r3, Codex #12 r1, Gemini #12 r1; simplified after Gemini's final pass on #12).
     $oneLabel = ''
-    if ($above -and $rows[$hi - 1].Count -eq 1) { $oneLabel = (([string]@($rows[$hi - 1].Values)[0]) -replace '\s+', ' ').Trim() }
+    if ($labels.Count -eq 1) { $oneLabel = (([string]@($labels.Values)[0]) -replace '\s+', ' ').Trim() }
+    # A header row with a range merged across columns may itself be a group row over the real header (one
+    # with a year cell, say, which is not counted as a possible header): flag it (Gemini finder on #13 bf468265).
+    if ($hi -ge 0) {
+      $hm = @($merges | Where-Object { $_.R1 -le [int]$rowNum[$hi] -and $_.R2 -ge [int]$rowNum[$hi] -and ($_.C2 -gt $_.C1 -or $_.R2 -gt $_.R1) } | ForEach-Object { $_.Ref })
+      if ($hm.Count -gt 0) {
+        $mNote = "Row $($rowNum[$hi]), taken as the header, has merged cells ($($hm -join ', ')), so it may be a group row over the real header or part of a header over two rows."
+        $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $mNote)" } else { "(Header row? $mNote Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)" }
+      }
+      # Every other row in the window that is not on the Layout line is named, by number only: no rule tells a row of
+      # data from a sub-header (a row of years under two Owner columns looks like data), so none is guessed (Gemini
+      # finder on #14, 1e8fe375 and 6635976f; Codex r3 and r5). ABOVE the header a row is skipped only if each of its
+      # cells was read as a label; rows already named as possible headers are not repeated. It costs no extra question:
+      # the sheet's Layout line is confirmed once per fingerprint anyway, and the fingerprint covers these rows.
+      $sRows = @(foreach ($i in $winRows) {
+        if ($i -eq $hi -or $others -contains $i) { continue }
+        $rn = [int]$rowNum[$i]
+        if ($i -gt $hi -or @($rows[$i].Keys | Where-Object { -not $labelCells.ContainsKey("$rn,$_") }).Count -gt 0) { $rn }
+      })
+      if ($sRows.Count -gt 0) {
+        $sNote = "Row$(if ($sRows.Count -gt 1) { 's' }) $($sRows -join ', ') $(if ($sRows.Count -gt 1) { 'were' } else { 'was' }) not read as part of the header but may be part of it or label its columns."
+        $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $sNote)" } else { "(Header row? $sNote Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)" }
+      }
+    }
     # A number is matched in the key column only, which must be exactly one column: the named one, or else
     # the ONE of $KeyNames this sheet has. A sheet with two of them (say Erf and Unit) cannot tell which number
     # was meant, so a number search there refuses and asks for keyHeader instead of guessing (Codex #11 r1);
@@ -247,25 +312,26 @@ try {
     # With keyHeader, ANY search (a number, or a unit like 305A) is an exact match in that one column only.
     $keyed = $isNumber -or [bool]$KeyHeader
     if ($hdrDoubt) { [void]$doubts.Add("'$label': $hdrDoubt") }
-    if ($oneLabel) { [void]$doubts.Add("'$label': (Title or group? The row above the header holds only '$oneLabel'. The columns were read without it: if it labels any column, some or all, the layout is wrong. Confirm it is only the sheet's title before using a name.)") }
+    $titleDoubt = ''
+    if ($oneLabel) { $titleDoubt = "(Title or group? The row above the header holds only '$oneLabel'. The columns were read without it: if it labels any column, some or all, the layout is wrong. Confirm it is only the sheet's title before using a name.)"; [void]$doubts.Add("'$label': $titleDoubt") }
     # Each cell as column=value, the value quoted with any ' doubled, so a moved column or a merged label over
     # other columns changes the line and needs confirming again (Codex #12 r7).
     $colName = { param($n) $t = ''; while ($n -gt 0) { $m = ($n - 1) % 26; $t = [string][char](65 + $m) + $t; $n = [int][math]::Floor(($n - 1) / 26) }; $t }
     # A wrapped cell (Alt+Enter) is shown on one line, its line breaks as spaces, so the line stays one line.
     $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { "$(& $colName $_)='" + ((([string]$rows[$r][$_]) -replace '\s+', ' ').Replace("'", "''")) + "'" }) -join ' ') }
-    # A fingerprint of every row the header is chosen from (the first 10 sheet rows from the first used one), on
+    # A fingerprint of every row in the window (the first 10 sheet rows from the first used one, through the row after the header), on
     # every Layout line, header found or not: any change there changes the line, so a saved confirmation never
     # covers a layout the person has not seen (Codex #13 r2, r3). It hashes the RAW values, whitespace and all,
     # each as row, column number and length-prefixed value, so no two different windows serialise alike; the
     # spacing is collapsed only for display.
     if ($rows.Count -gt 0) {
       $win = New-Object System.Text.StringBuilder
-      for ($w = 0; $w -lt $rows.Count -and $rowNum[$w] -lt $rowNum[0] + 10; $w++) {
+      for ($w = 0; $w -lt $rows.Count -and $rowNum[$w] -le $winEnd; $w++) {
         [void]$win.Append("r$($rowNum[$w]);")
         foreach ($k in @($rows[$w].Keys | Sort-Object)) { $v = [string]$rows[$w][$k]; [void]$win.Append("c$k,$($v.Length):$v;") }
       }
       # Merged ranges touching the window count too, so a changed merge there changes the line on any sheet.
-      $wTop = [int]$rowNum[0]; $wBot = $wTop + 9
+      $wTop = [int]$rowNum[0]; $wBot = $winEnd
       foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
         $ref = [string]$mc.GetAttribute('ref'); $ends = $ref.Split(':')
         $s1 = $ends[0] -replace '[^0-9]', ''; $s2 = $ends[$ends.Count - 1] -replace '[^0-9]', ''
@@ -275,17 +341,21 @@ try {
     }
     # The fingerprint also hashes the line as shown and the sheet's Check lines, so a new script version that
     # reads the same rows differently gives a new fingerprint and the person confirms again (Codex #13 r6).
+    # Every column's name as resolved (group and header), so a change in how labels map onto columns, a new
+    # script version say, changes the fingerprint even when the rows and the Layout text do not (Gemini on #14).
+    $colMap = ((@(@($header.Keys) + @($group.Keys) | Sort-Object -Unique) | ForEach-Object { $kl = [string](& $keyLabel $_); "h$_,$($kl.Length):$kl" }) -join ';')
     $fpFor = { param($body)
       if ($rows.Count -eq 0) { return '' }
       $sha = [System.Security.Cryptography.SHA256]::Create()
-      try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win.ToString() + "`n" + $body + "`n" + $hdrDoubt + "`n" + $oneLabel)) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
-      "; top rows $($rowNum[0])-$([int]$rowNum[0] + 9) fingerprint $fp"
+      try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win.ToString() + "`n" + $body + "`n" + $hdrDoubt + "`n" + $titleDoubt + "`n" + $colMap)) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+      "; top rows $($rowNum[0])-$winEnd fingerprint $fp"
     }
     if ($hi -lt 0) { $nh = "'$label': no header row found"; [void]$layouts.Add($nh + (& $fpFor $nh)) }
     else {
       $lay = "'$label': header row $($rowNum[$hi]): $(& $cellsOf $hi)"
-      if ($above -and $rows[$hi - 1].Count -ge 2) { $lay += "; group row $($rowNum[$hi - 1]): $(& $cellsOf ($hi - 1))" }
-      elseif ($above -and $rows[$hi - 1].Count -eq 1) { $lay += "; row $($rowNum[$hi - 1]) holds only $(& $cellsOf ($hi - 1))" }
+      $labText = ((@($labels.Keys | Sort-Object) | ForEach-Object { "$(& $colName $_)='" + ((([string]$labels[$_]) -replace '\s+', ' ').Replace("'", "''")) + "'" }) -join ' ')
+      if ($labels.Count -ge 2) { $lay += "; group row $($aboveRow): $labText" }
+      elseif ($labels.Count -eq 1) { $lay += "; row $($aboveRow) holds only $labText" }
       # Every merged range that touches the header row or the row above it, exactly as the file has it (across,
       # down or both), so a changed merge changes the line (Codex #12 r8).
       # By worksheet row: the header's own row and the one directly above it, blank or not (Codex #12 r9).
