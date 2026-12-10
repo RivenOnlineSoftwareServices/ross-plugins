@@ -508,6 +508,13 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $rep; find = '305'; keyHeader = 'Unit Unit' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: keyHeader "Unit Unit" picks the grouped one and names it' ($script:lastExit -eq 0 -and $o -match 'Grouped Unit Owner' -and $o -notmatch 'Plain Unit Owner' -and $o -match "\(matched in column 'Unit Unit'\)")
+    # Codex #11 r9: an older saved name for a grouped column ("Unit no" under group "Unit") is not used silently,
+    # but the output names the grouped column it may mean.
+    $old = Join-Path $docs 'Older grouped name.xlsx'
+    New-Book $old ((Row 1 @('Unit', 'Owner')) + (Row 2 @('Unit no', 'Name', 'Phone')) + (Row 3 @('41', 'Prefix Owner', '0821')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $old; find = '41'; keyHeader = 'Unit no' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: an older grouped name finds nothing silently and names the grouped column to confirm' ($script:lastExit -eq 0 -and $o -notmatch 'Prefix Owner' -and $o -match "Not the same name: 'Sheet1' has the grouped column 'Unit Unit no'")
     # Gemini #11 r2: a hidden sheet is marked, and a sheet that cannot be opened is named, never dropped.
     $hid = Join-Path $docs 'Hidden and broken.xlsx'
     New-Book $hid @(((Row 1 @('Door no', 'Owner')) + (Row 2 @('305', 'Current Owner'))), ((Row 1 @('Door no', 'Owner')) + (Row 2 @('305', 'Former Owner'))), ((Row 1 @('Door no', 'Owner')) + (Row 2 @('305', 'Unseen Owner')))) -hidden @(2) -broken @(3)

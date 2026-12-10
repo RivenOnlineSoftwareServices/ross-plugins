@@ -129,6 +129,7 @@ try {
   $skipped = New-Object System.Collections.ArrayList
   # Sheets that could not be opened are named in the output, never dropped silently (Gemini #11 r2).
   $unreadable = New-Object System.Collections.ArrayList
+  $hints = New-Object System.Collections.ArrayList
   foreach ($sheet in $wb.SelectNodes('/s:workbook/s:sheets/s:sheet', $wns)) {
     $rid = $sheet.GetAttribute('id', $R)
     # A hidden sheet is often an old list: it is searched, but marked so a former owner is not taken as current.
@@ -201,7 +202,18 @@ try {
     # With keyHeader, ANY search (a number, or a unit like 305A) is an exact match in that one column only.
     $keyed = $isNumber -or [bool]$KeyHeader
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
-    if ($keyed -and $keyCols.Count -eq 0) { [void]$skipped.Add($label); continue }
+    if ($keyed -and $keyCols.Count -eq 0) {
+      [void]$skipped.Add($label)
+      # A keyHeader saved under the older naming ("Unit no" for "Unit no" under the group "Unit") no longer matches.
+      # Never fall back to it silently (an ungrouped column could carry that name elsewhere): name the grouped
+      # column it may have meant, so the person can confirm it and the new name is saved (Codex #11 r9).
+      if ($KeyHeader) {
+        foreach ($k in @($header.Keys | Where-Object { (& $grouped $_) -and ((& $plain $_) -ieq $KeyHeader -or (& $full $_) -ieq $KeyHeader) })) {
+          [void]$hints.Add("'$label' has the grouped column '$(& $keyLabel $k)': if that is the one meant, confirm it and search again with keyHeader '$(& $keyLabel $k)', and save that name.")
+        }
+      }
+      continue
+    }
     $shown = $false
     # Pass 2: rows below the header that contain the term.
     for ($i = $hi + 1; $i -lt $rows.Count -and -not $truncated; $i++) {
@@ -233,6 +245,7 @@ try {
   $out | ForEach-Object { Write-Output $_ }
   if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown. Search for something more specific before relying on this list.)" }
   if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $(($skipped | ForEach-Object { "'$_'" }) -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
+  foreach ($h in $hints) { Write-Output "Not the same name: $h" }
   if ($unreadable.Count -gt 0) { Write-Output "Could not read: $(($unreadable | ForEach-Object { "'$_'" }) -join ', '). These sheets were not searched, so the result above may be incomplete." }
   if ($printed -eq 0) {
     if ($KeyHeader) { Write-Output "No row has $KeyHeader '$Find' (only sheets with exactly one '$KeyHeader' column are searched)." }
