@@ -179,16 +179,19 @@ try {
     # was meant, so a number search there refuses and asks for keyHeader instead of guessing (Codex #11 r1);
     # nor can a sheet with two columns of the key's name.
     # A column under a group label (Postal Address | Unit) is named with it ("Postal Address Unit"), as in the
-    # output. keyHeader must name it in that full form, so "Unit" never reaches a postal-address Unit (Gemini #11 r2),
+    # output. keyHeader must name it with its group in front ($keyLabel), so "Unit" never reaches a postal-address Unit (Gemini #11 r2),
     # and such a column is never picked automatically (Gemini on #11).
     # A header wrapped onto two lines in Excel (Alt+Enter) reads as one line: "Door<newline>no" is "Door no".
     $plain = { param($k) (([string]$header[$k]) -replace '\s+', ' ').Trim() }
     # Whether a column is grouped is kept apart from how its label reads: group "Unit" over "Unit no" is still grouped (Codex #11 r2).
     $grouped = { param($k) [bool]($group.ContainsKey($k) -and $group[$k]) }
     $full = { param($k) $h = & $plain $k; if ((& $grouped $k) -and -not $h.StartsWith($group[$k], [System.StringComparison]::OrdinalIgnoreCase)) { "$($group[$k]) $h" } else { $h } }
+    # The name keyHeader must use: a grouped column ALWAYS carries its group, even when the header already starts
+    # with it ("Unit" under group "Unit" is "Unit Unit"), so it can never be confused with an ungrouped Unit (Codex #11 r8).
+    $keyLabel = { param($k) $h = & $plain $k; if (& $grouped $k) { "$($group[$k]) $h" } else { $h } }
     $keyCols = @(); $keyName = ''
     if ($KeyHeader) {
-      $keyCols = @($header.Keys | Where-Object { (& $full $_) -ieq $KeyHeader }); $keyName = $KeyHeader
+      $keyCols = @($header.Keys | Where-Object { (& $keyLabel $_) -ieq $KeyHeader }); $keyName = $KeyHeader
     } else {
       $auto = { param($kn) @($header.Keys | Where-Object { -not (& $grouped $_) -and (& $plain $_) -ieq $kn }) }
       $found = @($KeyNames | Where-Object { (& $auto $_).Count -gt 0 })
@@ -216,7 +219,7 @@ try {
       if (-not $shown) {
         [void]$out.Add("Sheet: $label"); $shown = $true
         # Says which column the number was matched in, so it can be checked against the kind of number asked for.
-        if ($keyed) { [void]$out.Add("(matched in column '$(& $full $keyCols[0])')") }
+        if ($keyed) { [void]$out.Add("(matched in column '$(& $keyLabel $keyCols[0])')") }
       }
       $pairs = foreach ($k in ($cells.Keys | Sort-Object)) {
         $h = if ($header.ContainsKey($k)) { & $plain $k } else { "Column $k" }

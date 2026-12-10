@@ -499,6 +499,15 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $mix; find = '305'; keyHeader = 'Unit' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: keyHeader Unit with an ungrouped Unit and a postal Unit finds the ungrouped one and names it' ($script:lastExit -eq 0 -and $o -match 'Right Ungrouped' -and $o -notmatch 'Wrong Postal' -and $o -match "\(matched in column 'Unit'\)")
+    # Codex #11 r8: a grouped column whose header repeats its group ("Unit" under "Unit") is "Unit Unit", never plain "Unit".
+    $rep = Join-Path $docs 'Unit under Unit.xlsx'
+    New-Book $rep ((Row 1 @('', 'Owner', 'Unit')) + (Row 2 @('Unit', 'Name', 'Unit', 'Code')) + (Row 3 @('305', 'Plain Unit Owner', '12', '7700')) + (Row 4 @('12', 'Grouped Unit Owner', '305', '8001')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $rep; find = '305'; keyHeader = 'Unit' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: keyHeader Unit picks the ungrouped Unit, not "Unit" under the group Unit' ($script:lastExit -eq 0 -and $o -match 'Plain Unit Owner' -and $o -notmatch 'Grouped Unit Owner')
+    Write-Req @{ script = 'xlsx-lookup'; path = $rep; find = '305'; keyHeader = 'Unit Unit' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: keyHeader "Unit Unit" picks the grouped one and names it' ($script:lastExit -eq 0 -and $o -match 'Grouped Unit Owner' -and $o -notmatch 'Plain Unit Owner' -and $o -match "\(matched in column 'Unit Unit'\)")
     # Gemini #11 r2: a hidden sheet is marked, and a sheet that cannot be opened is named, never dropped.
     $hid = Join-Path $docs 'Hidden and broken.xlsx'
     New-Book $hid @(((Row 1 @('Door no', 'Owner')) + (Row 2 @('305', 'Current Owner'))), ((Row 1 @('Door no', 'Owner')) + (Row 2 @('305', 'Former Owner'))), ((Row 1 @('Door no', 'Owner')) + (Row 2 @('305', 'Unseen Owner')))) -hidden @(2) -broken @(3)
