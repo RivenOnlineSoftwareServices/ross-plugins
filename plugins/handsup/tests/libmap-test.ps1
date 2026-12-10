@@ -592,7 +592,7 @@ if ($lm.Success) {
     $v4 = Join-Path $docs 'Merged header row.xlsx'
     New-Book $v4 ((('<row r="1">' + (Cell 'A1' 'Unit') + (Cell 'C1' 'Owner') + '</row>')) + (Row 2 @('Erf', 'Unit', 'Name', '2026')) + (Row 3 @('305', '12', 'Mh Alice', 'Paid'))) -merges @{ 1 = @('A1:B1', 'C1:D1') }
     Write-Req @{ script = 'xlsx-lookup'; path = $v4; find = 'Mh Alice' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.6: a header row with cells merged across columns is flagged Header row?' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1, taken as the header, has cells merged across columns \(A1:B1, C1:D1\)")
+    Check 'xlsx-lookup 0.3.6: a header row with cells merged across columns is flagged Header row?' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1, taken as the header, has merged cells \(A1:B1, C1:D1\)")
     $v5 = Join-Path $docs 'Missing shared string.xlsx'
     New-Book $v5 ((Row 1 @('Unit', 'Owner')) + ('<row r="2"><c r="A2" t="s"><v>99</v></c>' + (Cell 'B2' 'Ms Alice') + '</row>'))
     Write-Req @{ script = 'xlsx-lookup'; path = $v5; find = 'Ms Alice' }; $o = Run-Command $lookup 'powershell'
@@ -607,6 +607,31 @@ if ($lm.Success) {
     New-Book $v8 ((Row 1 @(' ')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Sr Alice')))
     Write-Req @{ script = 'xlsx-lookup'; path = $v8; find = 'Sr Alice' }; $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.6: a row holding only spaces is empty: no Title or group?, the window starts at row 2' ($o -match 'top rows 2-11 fingerprint' -and $o -notmatch 'Title or group' -and $o -match '- Unit: 305 \| Owner: Sr Alice')
+    # Gemini finder on #14.
+    $w1 = Join-Path $docs 'Header merged down.xlsx'
+    New-Book $w1 ((Row 1 @('Unit', 'Owner', 'Tenant')) + (Row 2 @('', 'Former')) + (Row 3 @('305', 'Md Bob', 'Md Alice'))) -merges @{ 1 = @('A1:A2', 'C1:C2') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $w1; find = 'Md Bob' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a header row merged down into a second row is flagged Header row?' ($o -match 'Row 1, taken as the header, has merged cells \(A1:A2, C1:C2\)')
+    $w2 = Join-Path $docs 'Absolute down merge.xlsx'
+    New-Book $w2 ((Row 1 @('Postal Address')) + (Row 3 @('Unit', 'Street', 'Owner')) + (Row 4 @('305', 'Main', 'Ad Alice'))) -merges @{ 1 = @('$A$1:$B$2') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $w2; find = '305' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: an absolute merge ref merged down ($A$1:$B$2) is read as the label above the header' ($o -match "row 2 holds only A='Postal Address'" -and $o -match 'Title or group\?')
+    $w3 = Join-Path $docs 'Merged header with candidate.xlsx'
+    New-Book $w3 ((('<row r="1">' + (Cell 'A1' 'Unit') + (Cell 'C1' 'Owner') + (Cell 'E1' 'Notes') + (Cell 'F1' 'Extra') + '</row>')) + (Row 2 @('Erf', 'Unit', 'Name')) + (Row 3 @('305', '12', 'Mc Alice', 'Paid'))) -merges @{ 1 = @('A1:B1', 'C1:D1') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $w3; find = 'Mc Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a merged header row with another candidate names both in one Header row? line' ($o -match 'Row 1 was taken as the header, but row 2 could also be the header\. Confirm which row is the header before using a name\. Row 1, taken as the header, has merged cells \(A1:B1, C1:D1\)')
+    $w4 = Join-Path $docs 'Mixed group row.xlsx'
+    New-Book $w4 ((('<row r="1">' + (Cell 'A1' 'Postal Address') + '</row>')) + (('<row r="2">' + (Cell 'C2' 'Owner') + '</row>')) + (Row 3 @('Unit', 'Street', 'Name', 'Email')) + (Row 4 @('305', 'Main', 'Mx Alice', 'mx@x.test'))) -merges @{ 1 = @('A1:B2', 'C2:D2') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $w4; find = 'Mx Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a group row mixing a merged-down label and its own label groups both' ($o -match 'Postal Address Unit: 305' -and $o -match 'Owner Name: Mx Alice' -and $o -match "group row 2: A='Postal Address' C='Owner'")
+    $w5 = Join-Path $docs 'Trailing merged column.xlsx'
+    New-Book $w5 ((('<row r="1">' + (Cell 'B1' 'Tenant') + (Cell 'D1' 'Owner') + '</row>')) + (Row 2 @('Unit', 'Name', 'Email', 'Name')) + (Row 3 @('305', 'Tc Bob', 'b@x.test', 'Tc Alice', 'Sold'))) -merges @{ 1 = @('B1:C1', 'D1:E1') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $w5; find = 'Tc Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a merged label covers a last column with no header cell' ($o -match 'Owner Column 5: Sold')
+    $w6 = Join-Path $docs 'Bad shared index.xlsx'
+    New-Book $w6 ((Row 1 @('Unit', 'Owner')) + ('<row r="2"><c r="A2" t="s"><v>-1</v></c>' + (Cell 'B2' 'Bi Alice') + '</row>') + ('<row r="3"><c r="A3" t="s"><v>bad</v></c>' + (Cell 'B3' 'Bi Bob') + '</row>'))
+    Write-Req @{ script = 'xlsx-lookup'; path = $w6; find = 'Bi Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a negative or non-numeric shared-string index is an empty cell, not a crash or another string' ($script:lastExit -eq 0 -and $o -match 'Bi Alice')
     # Gemini #12 final P3: a wrapped header cell keeps the Layout line on one line.
     $wrp = Join-Path $docs 'Wrapped layout.xlsx'
     New-Book $wrp ((Row 1 @("Door`nno", 'Owner')) + (Row 2 @('305', 'Wrapped Owner')))

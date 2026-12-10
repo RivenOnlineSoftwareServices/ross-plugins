@@ -158,7 +158,8 @@ try {
       foreach ($c in $row.SelectNodes('s:c', $sns)) {
         $v = $c.SelectSingleNode('s:v', $sns)
         $type = $c.GetAttribute('t')
-        $text = if ($type -eq 's' -and $null -ne $v) { $shared[[int]$v.InnerText] }
+        $si = 0
+        $text = if ($type -eq 's' -and $null -ne $v) { if ([int]::TryParse(([string]$v.InnerText).Trim(), [ref]$si) -and $si -ge 0 -and $si -lt @($shared).Count) { $shared[$si] } else { '' } }
                 elseif ($type -eq 'inlineStr') { (($c.SelectNodes('.//s:t', $sns) | ForEach-Object { $_.InnerText }) -join '') }
                 elseif ($null -ne $v) { $v.InnerText } else { '' }
         # A cell holding only spaces is empty, as a cleared cell is (Gemini final pass on #13).
@@ -233,7 +234,7 @@ try {
       # A merged label covers its merged columns and no more; an unmerged one runs on to the next label as
       # before (Gemini finder on #13 bf468265).
       $current = ''; $stopAt = 0
-      $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
+      $maxCol = (@($header.Keys) + @($labels.Keys) + @($mEnd.Values) | Measure-Object -Maximum).Maximum
       for ($k = 1; $k -le $maxCol; $k++) {
         if ($labels.ContainsKey($k)) { $current = (([string]$labels[$k]) -replace '\s+', ' ').Trim(); $stopAt = if ($mEnd.ContainsKey($k)) { $mEnd[$k] } else { 0 } }
         $group[$k] = $current
@@ -249,9 +250,9 @@ try {
     # A header row with a range merged across columns may itself be a group row over the real header (one
     # with a year cell, say, which is not counted as a possible header): flag it (Gemini finder on #13 bf468265).
     if ($hi -ge 0) {
-      $hm = @($merges | Where-Object { $_.R1 -le [int]$rowNum[$hi] -and $_.R2 -ge [int]$rowNum[$hi] -and $_.C2 -gt $_.C1 } | ForEach-Object { $_.Ref })
+      $hm = @($merges | Where-Object { $_.R1 -le [int]$rowNum[$hi] -and $_.R2 -ge [int]$rowNum[$hi] -and ($_.C2 -gt $_.C1 -or $_.R2 -gt $_.R1) } | ForEach-Object { $_.Ref })
       if ($hm.Count -gt 0) {
-        $mNote = "Row $($rowNum[$hi]), taken as the header, has cells merged across columns ($($hm -join ', ')), so it may be a group row over the real header."
+        $mNote = "Row $($rowNum[$hi]), taken as the header, has merged cells ($($hm -join ', ')), so it may be a group row over the real header or part of a header over two rows."
         $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $mNote)" } else { "(Header row? $mNote Confirm which row is the header before using a name.)" }
       }
     }
@@ -313,10 +314,13 @@ try {
     }
     # The fingerprint also hashes the line as shown and the sheet's Check lines, so a new script version that
     # reads the same rows differently gives a new fingerprint and the person confirms again (Codex #13 r6).
+    # Every column's name as resolved (group and header), so a change in how labels map onto columns, a new
+    # script version say, changes the fingerprint even when the rows and the Layout text do not (Gemini on #14).
+    $colMap = ((@(@($header.Keys) + @($group.Keys) | Sort-Object -Unique) | ForEach-Object { $kl = [string](& $keyLabel $_); "h$_,$($kl.Length):$kl" }) -join ';')
     $fpFor = { param($body)
       if ($rows.Count -eq 0) { return '' }
       $sha = [System.Security.Cryptography.SHA256]::Create()
-      try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win.ToString() + "`n" + $body + "`n" + $hdrDoubt + "`n" + $titleDoubt)) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+      try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win.ToString() + "`n" + $body + "`n" + $hdrDoubt + "`n" + $titleDoubt + "`n" + $colMap)) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
       "; top rows $($rowNum[0])-$([int]$rowNum[0] + 9) fingerprint $fp"
     }
     if ($hi -lt 0) { $nh = "'$label': no header row found"; [void]$layouts.Add($nh + (& $fpFor $nh)) }
