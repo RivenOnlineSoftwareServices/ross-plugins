@@ -571,11 +571,42 @@ if ($lm.Success) {
     $gB = Join-Path $docs 'Email header.xlsx'
     New-Book $gB ((Row 1 @('Owners', 'Register', 'Active')) + (Row 2 @('Unit', 'Owner', 'contact@example.com')) + (Row 3 @('305', 'Em Alice', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $gB; find = 'Em Alice' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: a possible header holding an email is still named' ($o -match "row 2 could also be the header")
+    Check 'xlsx-lookup 0.3.5: a possible header holding an email is still named, by number only' ($o -match "row 2 could also be the header" -and $o -notmatch 'contact@example')
     $gC = Join-Path $docs 'Email row first.xlsx'
     New-Book $gC ((Row 1 @('Owners', 'Register', 'Active')) + (Row 2 @('Office', 'office@x.test')) + (Row 3 @('Unit', 'Owner', 'Notes')) + (Row 4 @('305', 'Ef Alice', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $gC; find = 'Ef Alice' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: a header after an email row is still named (Codex #13 r6)' ($o -match "row 3 could also be the header")
+    Check 'xlsx-lookup 0.3.5: a header after an email row is still named (Codex #13 r6), and the email row is not quoted' ($o -match "row 3 could also be the header" -and $o -notmatch 'office@x')
+    # HandsUp 0.3.6 (Gemini finder on #13 bf468265).
+    $v1 = Join-Path $docs 'Vertical title.xlsx'
+    New-Book $v1 ((Row 1 @('Postal Address')) + (Row 3 @('Unit', 'Street', 'Owner')) + (Row 4 @('305', 'Main', 'Vm Alice'))) -merges @{ 1 = @('A1:B2') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $v1; find = '305' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a label merged down onto the row above the header is flagged Title or group?' ($o -match "Title or group\? The row above the header holds only 'Postal Address'" -and $o -match "row 2 holds only A='Postal Address'")
+    $v2 = Join-Path $docs 'Vertical group.xlsx'
+    New-Book $v2 ((('<row r="1">' + (Cell 'A1' 'Postal Address') + (Cell 'C1' 'Owner') + '</row>')) + (Row 3 @('Unit', 'Street', 'Name', 'Email')) + (Row 4 @('305', 'Main', 'Vg Alice', 'vg@x.test'))) -merges @{ 1 = @('A1:B2', 'C1:D2') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $v2; find = 'Vg Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: group labels merged down over two rows still group the columns under them' ($o -match 'Postal Address Unit: 305' -and $o -match 'Owner Name: Vg Alice' -and $o -match "group row 2: A='Postal Address' C='Owner'")
+    $v3 = Join-Path $docs 'Merge end.xlsx'
+    New-Book $v3 ((('<row r="1">' + (Cell 'B1' 'Tenant') + (Cell 'E1' 'Owner') + '</row>')) + (Row 2 @('Unit', 'Name', 'Email', 'Status', 'Name', 'Email')) + (Row 3 @('305', 'Me Bob', 'b@x.test', 'Sold', 'Me Alice', 'a@x.test'))) -merges @{ 1 = @('B1:C1', 'E1:F1') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $v3; find = 'Me Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a merged group label stops at its merge end' ($o -match 'Tenant Name: Me Bob' -and $o -match '\| Status: Sold' -and $o -notmatch 'Tenant Status' -and $o -match 'Owner Name: Me Alice')
+    $v4 = Join-Path $docs 'Merged header row.xlsx'
+    New-Book $v4 ((('<row r="1">' + (Cell 'A1' 'Unit') + (Cell 'C1' 'Owner') + '</row>')) + (Row 2 @('Erf', 'Unit', 'Name', '2026')) + (Row 3 @('305', '12', 'Mh Alice', 'Paid'))) -merges @{ 1 = @('A1:B1', 'C1:D1') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $v4; find = 'Mh Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a header row with cells merged across columns is flagged Header row?' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1, taken as the header, has cells merged across columns \(A1:B1, C1:D1\)")
+    $v5 = Join-Path $docs 'Missing shared string.xlsx'
+    New-Book $v5 ((Row 1 @('Unit', 'Owner')) + ('<row r="2"><c r="A2" t="s"><v>99</v></c>' + (Cell 'B2' 'Ms Alice') + '</row>'))
+    Write-Req @{ script = 'xlsx-lookup'; path = $v5; find = 'Ms Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a cell pointing at a missing shared string is empty, not a crash' ($script:lastExit -eq 0 -and $o -match 'Ms Alice')
+    $v6 = Join-Path $docs 'Window merge A.xlsx'; $v7 = Join-Path $docs 'Window merge B.xlsx'
+    $wmRows = (Row 1 @('Unit', 'Owner')) + (Row 2 @('305', 'Wm Alice')) + (Row 5 @('Note', 'x'))
+    New-Book $v6 $wmRows; New-Book $v7 $wmRows -merges @{ 1 = @('A5:B5') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $v6; find = 'Wm Alice' }; $l6 = & $layOf (Run-Command $lookup 'powershell')
+    Write-Req @{ script = 'xlsx-lookup'; path = $v7; find = 'Wm Alice' }; $l7 = & $layOf (Run-Command $lookup 'powershell')
+    Check 'xlsx-lookup 0.3.6: a merge added lower in the top 10 rows changes the fingerprint' ($l6 -match 'fingerprint [0-9a-f]{12}' -and $l7 -match 'fingerprint [0-9a-f]{12}' -and $l6 -ne $l7)
+    $v8 = Join-Path $docs 'Space row.xlsx'
+    New-Book $v8 ((Row 1 @(' ')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Sr Alice')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $v8; find = 'Sr Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.6: a row holding only spaces is empty: no Title or group?, the window starts at row 2' ($o -match 'top rows 2-11 fingerprint' -and $o -notmatch 'Title or group' -and $o -match '- Unit: 305 \| Owner: Sr Alice')
     # Gemini #12 final P3: a wrapped header cell keeps the Layout line on one line.
     $wrp = Join-Path $docs 'Wrapped layout.xlsx'
     New-Book $wrp ((Row 1 @("Door`nno", 'Owner')) + (Row 2 @('305', 'Wrapped Owner')))
@@ -705,7 +736,7 @@ if ($lm.Success) {
     New-Book $lgr ((Row 1 @('Postal Address')) + (Row 2 @('Unit', 'Street', 'Owner')) + (Row 3 @('305', 'Main', 'Postal Carol')))
     Write-Req @{ script = 'xlsx-lookup'; path = $lgr; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a left-edge one-cell label over Unit is flagged Title or group? with the matched row' ($script:lastExit -eq 0 -and $o -match 'Postal Carol' -and $o -match "Title or group\? The row above the header holds only 'Postal Address'" -and $o -match 'before using a name')
+    Check 'xlsx-lookup 0.3.4: a left-edge one-cell label over Unit is flagged Title or group? with the matched row' ($script:lastExit -eq 0 -and $o -match 'Postal Carol' -and $o -match "Title or group\? The row above the header holds only 'Postal Address'" -and $o -match 'if it labels any column, some or all, the layout is wrong')
     # A one-cell label with a blank row between it and the header is a title: no flag.
     $gap = Join-Path $docs 'Title gap.xlsx'
     New-Book $gap ((Row 1 @('Owners list')) + (Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Gap Owner')))
