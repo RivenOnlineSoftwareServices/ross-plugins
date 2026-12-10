@@ -419,7 +419,7 @@ if ($lm.Success) {
 
     # 0.3.3: a sectional scheme numbers units or doors, not erven. With no keyHeader, a sheet's key column is the
     # first of Erf, Unit, Unit no, Door, Door no, Section, Section no, Stand that it has.
-    function New-Book([string]$file, [string[]]$sheetRows, [int[]]$hidden = @(), [int[]]$broken = @()) {
+    function New-Book([string]$file, [string[]]$sheetRows, [int[]]$hidden = @(), [int[]]$broken = @(), [hashtable]$merges = @{}) {
         # One sheet per string of row XML, named Sheet1, Sheet2 ... A sheet number in $hidden is marked hidden;
         # one in $broken points at a part that is not in the file.
         $parts = [ordered]@{
@@ -431,7 +431,9 @@ if ($lm.Success) {
             $tg = if ($i -in $broken) { "worksheets/missing$i.xml" } else { "worksheets/sheet$i.xml" }
             $sh += "<sheet name=`"Sheet$i`" sheetId=`"$i`"$st r:id=`"rId$i`"/>"
             $rl += "<Relationship Id=`"rId$i`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"$tg`"/>"
-            $parts["xl/worksheets/sheet$i.xml"] = '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + $sheetRows[$i - 1] + '</sheetData></worksheet>'
+            # A sheet number in $merges lists its merged ranges ("C1:D1"), written after sheetData as Excel does.
+            $mx = if ($merges.ContainsKey($i)) { '<mergeCells>' + (($merges[$i] | ForEach-Object { "<mergeCell ref=`"$_`"/>" }) -join '') + '</mergeCells>' } else { '' }
+            $parts["xl/worksheets/sheet$i.xml"] = '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + $sheetRows[$i - 1] + '</sheetData>' + $mx + '</worksheet>'
         }
         $parts['xl/workbook.xml'] = '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + $sh + '</sheets></workbook>'
         $parts['xl/_rels/workbook.xml.rels'] = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + $rl + '</Relationships>'
@@ -493,15 +495,63 @@ if ($lm.Success) {
     # Gemini #11 r3: a one-cell banner over only some columns ("Postal Address" over Unit) is a group, but a
     # one-cell title at the left edge is not.
     $ban = Join-Path $docs 'Banner.xlsx'
-    New-Book $ban (('<row r="1">' + (Cell 'C1' 'Postal Address') + '</row>') + (Row 2 @('Owner', 'Email', 'Unit', 'Street')) + (Row 3 @('Banner Alice', 'a@x.test', '305', 'Main')))
+    New-Book $ban (('<row r="1">' + (Cell 'C1' 'Postal Address') + '</row>') + (Row 2 @('Owner', 'Email', 'Unit', 'Street')) + (Row 3 @('Banner Alice', 'a@x.test', '305', 'Main'))) -merges @{ 1 = @('C1:D1') }
     Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.3: a one-cell "Postal Address" banner over Unit makes it grouped, so 305 is not found there' ($o -notmatch 'Banner Alice')
+    Check 'xlsx-lookup 0.3.4: a "Postal Address" cell merged over Unit and Street groups them: 305 is not found, and the sheet is named as not searched with that column' ($script:lastExit -eq 0 -and $o -notmatch 'Banner Alice' -and $o -match "Not searched \(no key column\): 'Sheet1' \(its columns: Owner, Email, Postal Address Unit")
+    Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305'; keyHeader = 'Postal Address Unit' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: keyHeader "Postal Address Unit" finds the row under the merged banner' ($script:lastExit -eq 0 -and $o -match 'Banner Alice' -and $o -match "matched in column 'Postal Address Unit'")
+    # Gemini #12 r1: an unmerged one-cell label right of the first column is not filled on to the right edge (it
+    # would group a second key column and hide it): no group, and a keyed result is flagged.
+    $ind = Join-Path $docs 'Indented label.xlsx'
+    New-Book $ind (('<row r="1">' + (Cell 'B1' 'Owners Register') + '</row>') + (Row 2 @('Erf', 'Unit', 'Owner')) + (Row 3 @('305', '12', 'Erf Alice')) + (Row 4 @('12', '305', 'Unit Bob')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $ind; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: an unmerged indented label does not hide Unit: Erf and Unit both count, so a bare number refuses' ($script:lastExit -ne 0 -and $o -match 'more than one number column \(Erf, Unit\)' -and $o -notmatch 'Erf Alice' -and $o -notmatch 'Unit Bob')
+    $unm = Join-Path $docs 'Unmerged banner.xlsx'
+    New-Book $unm (('<row r="1">' + (Cell 'C1' 'Postal Address') + '</row>') + (Row 2 @('Owner', 'Email', 'Unit', 'Street')) + (Row 3 @('Loose Alice', 'a@x.test', '305', 'Main')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $unm; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: an unmerged one-cell banner is flagged Title or group? on the matched row' ($script:lastExit -eq 0 -and $o -match "Title or group\? The row above the header holds only 'Postal Address'")
+    # A one-cell title merged across the whole header is the title: no group, no flag.
+    $mt = Join-Path $docs 'Merged title.xlsx'
+    New-Book $mt ((Row 1 @('Owners list')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Merged Title Owner'))) -merges @{ 1 = @('A1:B1') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $mt; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a title merged across the whole header is neither a group nor flagged' ($script:lastExit -eq 0 -and $o -match 'Merged Title Owner' -and $o -notmatch 'Title or group')
+    # Gemini #12 r1: an error naming two number columns gives the real headers, and keyHeader ignores a full stop.
+    $edot = Join-Path $docs 'Erf No dot.xlsx'
+    New-Book $edot ((Row 1 @('Unit', 'Erf No.', 'Owner')) + (Row 2 @('1', '305', 'Dot Erf Owner')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $edot; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: the two-number-column error names the header as written ("Erf No.")' ($script:lastExit -ne 0 -and $o -match 'Erf No\.')
+    Write-Req @{ script = 'xlsx-lookup'; path = $edot; find = '305'; keyHeader = 'Erf no' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: keyHeader "Erf no" finds the column headed "Erf No."' ($script:lastExit -eq 0 -and $o -match 'Dot Erf Owner')
+    # Gemini #12 r1: a header holding "@" or ordinals (1st, 2nd) is still the header.
+    $ord = Join-Path $docs 'Ordinal headers.xlsx'
+    New-Book $ord ((Row 1 @('Unit', 'Owner', '@', '1st', '2nd')) + (Row 2 @('305', 'Ordinal Alice', 'a@x.test', 'Y', 'N')) + (Row 3 @('G05', 'Ordinal Bob', 'None', 'Y', 'N')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $ord; find = 'Alice' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a header with "@", "1st" and "2nd" stays the header, so a surname search finds row 2' ($script:lastExit -eq 0 -and $o -match 'Ordinal Alice' -and $o -match 'Unit: 305')
     $tit = Join-Path $docs 'Titled.xlsx'
     New-Book $tit ((Row 1 @('Owners list')) + (Row 2 @('Owner', 'Email', 'Unit')) + (Row 3 @('Titled Bob', 'b@x.test', '305')))
     Write-Req @{ script = 'xlsx-lookup'; path = $tit; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.3: a one-cell title at the left edge is not a group, so 305 is found under Unit' ($script:lastExit -eq 0 -and $o -match 'Titled Bob')
+    Check 'xlsx-lookup 0.3.4: one label at the left edge above the header: 305 is found under Unit, with a Title or group? line naming it' ($script:lastExit -eq 0 -and $o -match 'Titled Bob' -and $o -match "Title or group\? The row above the header holds only 'Owners list'")
+    # Codex #12 r1: a left-edge "Postal Address" over Unit cannot be told from a title, so the result says so.
+    $lgr = Join-Path $docs 'Left group.xlsx'
+    New-Book $lgr ((Row 1 @('Postal Address')) + (Row 2 @('Unit', 'Street', 'Owner')) + (Row 3 @('305', 'Main', 'Postal Carol')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $lgr; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a left-edge one-cell label over Unit is flagged Title or group? with the matched row' ($script:lastExit -eq 0 -and $o -match "Title or group\? The row above the header holds only 'Postal Address'" -and $o -match 'confirm before using a name')
+    # A one-cell label with a blank row between it and the header is a title: no flag.
+    $gap = Join-Path $docs 'Title gap.xlsx'
+    New-Book $gap ((Row 1 @('Owners list')) + (Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Gap Owner')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $gap; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a title with a blank row before the header is not flagged' ($script:lastExit -eq 0 -and $o -match 'Gap Owner' -and $o -notmatch 'Title or group')
     # Gemini #11 r4: "Erf No" and "Door No." are key columns, so a sheet with Unit and Erf No refuses a bare number,
     # and a sheet headed "Door No." is searched.
     $erfu = Join-Path $docs 'Unit and Erf No.xlsx'
@@ -514,12 +564,18 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $dot; find = '305' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.4: a column headed "Door No." is the key column' ($script:lastExit -eq 0 -and $o -match 'Dotted Owner')
-    # Gemini #11 r4: a first data row wider than the header, holding a lettered unit and an email, is not the header.
+    # Gemini #11 r4, Codex #12 r1: a first data row wider than the header is not the header when it holds a unit
+    # with letters (G05) or an email; each protection is tested alone.
     $wide = Join-Path $docs 'Wide data row.xlsx'
-    New-Book $wide ((Row 1 @('Door no', 'Owner', 'Email')) + (Row 2 @('305A', 'Alpha Owner', 'a@x.test', 'Paid')))
-    Write-Req @{ script = 'xlsx-lookup'; path = $wide; find = '305A' }
+    New-Book $wide ((Row 1 @('Door no', 'Owner')) + (Row 2 @('G05', 'Gee Owner', 'Paid')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $wide; find = 'G05'; keyHeader = 'Door no' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a data row of a lettered unit and an email is never taken as the header' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -match "matched in column 'Door no'")
+    Check 'xlsx-lookup 0.3.4: a wider data row holding G05 (no email) is never taken as the header' ($script:lastExit -eq 0 -and $o -match 'Gee Owner' -and $o -match "matched in column 'Door no'")
+    $wmail = Join-Path $docs 'Wide email row.xlsx'
+    New-Book $wmail ((Row 1 @('Door no', 'Owner', 'Email')) + (Row 2 @('A', 'Eve Owner', 'e@x.test', 'Paid')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $wmail; find = 'A'; keyHeader = 'Door no' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a wider data row holding an email (no number) is never taken as the header' ($script:lastExit -eq 0 -and $o -match 'Eve Owner' -and $o -match "matched in column 'Door no'")
     # Gemini #11 r2: keyHeader "Unit" names only an ungrouped Unit column, never "Postal Address Unit".
     Write-Req @{ script = 'xlsx-lookup'; path = $grp; find = '305'; keyHeader = 'Unit' }
     $o = Run-Command $lookup 'powershell'

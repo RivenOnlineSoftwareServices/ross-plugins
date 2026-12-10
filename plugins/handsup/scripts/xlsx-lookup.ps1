@@ -164,22 +164,37 @@ try {
     $hi = -1; $best = 0
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
-      # A cell holding a number, a lettered unit (305A) or an email is data, so its row is never the header (Gemini #11 r4).
-      $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^[0-9.,-]+$' -or $cell -match '^[0-9]+[A-Za-z]{1,2}$' -or $cell -match '@' })
+      # A cell holding a number, a unit with letters (305A, G05) or an email is data, so its row is never the header (Gemini #11 r4, Codex #12 r1).
+      $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^[0-9.,-]+$' -or ($cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -and $cell -notmatch '^[0-9]+(st|nd|rd|th)$') -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
       if ($allText -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
     # A group row just above the header (e.g. Resident | Co-Resident | Contractor) names the columns under it,
-    # so repeated headers read as "Resident Email", "Co-Resident Email". Used if it has 2+ labels, or one as below.
+    # so repeated headers read as "Resident Email", "Co-Resident Email". Used if it has 2+ labels; one label, see below.
     $group = @{}
-    # One label counts too when it starts right of the first header column (a "Postal Address" banner over only
-    # some columns): a sheet title starts at the left edge, a group banner does not (Gemini #11 r3).
-    $firstHdr = if ($header.Count -gt 0) { ($header.Keys | Measure-Object -Minimum).Minimum } else { 0 }
-    $banner = $hi -ge 1 -and ($rows[$hi - 1].Count -ge 2 -or ($rows[$hi - 1].Count -eq 1 -and @($rows[$hi - 1].Keys)[0] -gt $firstHdr))
-    if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $rowNum[$hi] - 1 -and $banner) {
+    $above = $hi -ge 1 -and $rowNum[$hi - 1] -eq $rowNum[$hi] - 1
+    if ($above -and $rows[$hi - 1].Count -ge 2) {
       $labels = $rows[$hi - 1]; $current = ''
       $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
       for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = (([string]$labels[$k]) -replace '\s+', ' ').Trim() }; $group[$k] = $current }
+    }
+    # ONE label right above the header is a group only over the columns its merged cell spans ("Postal Address"
+    # merged over Unit and Street), never filled on to the right edge. Merged across the whole header it is the
+    # sheet's title. Not merged, it could be either: a keyed result from this sheet says so and asks
+    # (Gemini #11 r3, Codex #12 r1, Gemini #12 r1).
+    $oneLabel = ''
+    if ($above -and $rows[$hi - 1].Count -eq 1) {
+      $bc = [int]@($rows[$hi - 1].Keys)[0]; $br = [string]$rowNum[$hi - 1]
+      $text = (([string]@($rows[$hi - 1].Values)[0]) -replace '\s+', ' ').Trim()
+      $span = $null
+      foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
+        $ends = ([string]$mc.GetAttribute('ref')).Split(':')
+        if ($ends.Count -eq 2 -and ($ends[0] -replace '[A-Za-z]', '') -eq $br -and ($ends[1] -replace '[A-Za-z]', '') -eq $br -and (Get-ColNumber $ends[0]) -eq $bc) { $span = @($bc, (Get-ColNumber $ends[1])) }
+      }
+      $hMin = ($header.Keys | Measure-Object -Minimum).Minimum; $hMax = ($header.Keys | Measure-Object -Maximum).Maximum
+      if ($null -ne $span -and $span[1] -gt $span[0]) {
+        if (-not ($span[0] -le $hMin -and $span[1] -ge $hMax)) { for ($k = $span[0]; $k -le $span[1]; $k++) { $group[$k] = $text } }
+      } else { $oneLabel = $text }
     }
     # A number is matched in the key column only, which must be exactly one column: the named one, or else
     # the ONE of $KeyNames this sheet has. A sheet with two of them (say Erf and Unit) cannot tell which number
@@ -198,12 +213,13 @@ try {
     $keyLabel = { param($k) $h = & $plain $k; if (& $grouped $k) { "$($group[$k]) $h" } else { $h } }
     $keyCols = @(); $keyName = ''
     if ($KeyHeader) {
-      $keyCols = @($header.Keys | Where-Object { (& $keyLabel $_) -ieq $KeyHeader }); $keyName = $KeyHeader
+      # A trailing full stop is ignored on both sides, as for the automatic key names ("Erf no" finds "Erf No.").
+      $keyCols = @($header.Keys | Where-Object { ((& $keyLabel $_) -replace '\.$', '') -ieq ($KeyHeader -replace '\.$', '') }); $keyName = $KeyHeader
     } else {
       # A trailing full stop is ignored, so "Unit No." is "Unit no" (Gemini #11 r4).
       $auto = { param($kn) @($header.Keys | Where-Object { -not (& $grouped $_) -and ((& $plain $_) -replace '\.$', '') -ieq $kn }) }
       $found = @($KeyNames | Where-Object { (& $auto $_).Count -gt 0 })
-      if ($found.Count -gt 1 -and $isNumber) { throw "Sheet '$($sheet.GetAttribute('name'))' has more than one number column ($($found -join ', ')), so '$Find' could be any of them. Ask which is meant and search again with keyHeader." }
+      if ($found.Count -gt 1 -and $isNumber) { throw "Sheet '$($sheet.GetAttribute('name'))' has more than one number column ($(($found | ForEach-Object { & $auto $_ } | ForEach-Object { & $keyLabel $_ }) -join ', ')), so '$Find' could be any of them. Ask which is meant and search again with keyHeader." }
       if ($found.Count -ge 1) { $keyName = $found[0]; $keyCols = & $auto $keyName }
     }
     # With keyHeader, ANY search (a number, or a unit like 305A) is an exact match in that one column only.
@@ -241,6 +257,7 @@ try {
         [void]$out.Add("Sheet: $label"); $shown = $true
         # Says which column the number was matched in, so it can be checked against the kind of number asked for.
         if ($keyed) { [void]$out.Add("(matched in column '$(& $keyLabel $keyCols[0])')") }
+        if ($keyed -and $oneLabel) { [void]$out.Add("(Title or group? The row above the header holds only '$oneLabel'. If it labels only some columns, the matched column may belong to it: confirm before using a name.)") }
       }
       $pairs = foreach ($k in ($cells.Keys | Sort-Object)) {
         # Row labels use the same names as keyHeader and the matched-column line, so a grouped column always
@@ -253,7 +270,7 @@ try {
     }
   }
   $out | ForEach-Object { Write-Output $_ }
-  if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown, and later rows and sheets were not read. Search for something more specific before relying on this list.)" }
+  if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown, and later rows and sheets were not read. Do not pick a person from this list: search again with a higher max, up to 50, or ask.)" }
   if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $($skipped -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
   foreach ($h in $hints) { Write-Output "Not the same name: $h" }
   if ($unreadable.Count -gt 0) { Write-Output "Could not read: $(($unreadable | ForEach-Object { "'$_'" }) -join ', '). These sheets were not searched, so the result above may be incomplete." }
