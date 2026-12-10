@@ -161,7 +161,8 @@ try {
         $text = if ($type -eq 's' -and $null -ne $v) { $shared[[int]$v.InnerText] }
                 elseif ($type -eq 'inlineStr') { (($c.SelectNodes('.//s:t', $sns) | ForEach-Object { $_.InnerText }) -join '') }
                 elseif ($null -ne $v) { $v.InnerText } else { '' }
-        if ($text -ne '') { $cells[(Get-ColNumber $c.GetAttribute('r'))] = $text }
+        # A cell holding only spaces is empty, as a cleared cell is (Gemini final pass on #13).
+        if ($text.Trim() -ne '') { $cells[(Get-ColNumber $c.GetAttribute('r'))] = $text }
       }
       if ($cells.Count -gt 0) { [void]$rows.Add($cells); [void]$rowNum.Add([int]$row.GetAttribute('r')) }
     }
@@ -175,22 +176,30 @@ try {
     $hi = -1; $best = 0; $loose = @(); $lBest = 0; $lHi = -1
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
-      $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^[0-9.,-]+$' -or $cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
+      $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^(?=.*[0-9])[0-9.,-]+$' -or $cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
       # A header has 2+ cells, so a one-cell title above a code-like header never wins (Codex #12 r3).
       if ($allText -and $vals.Count -ge 2 -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
-      $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^[0-9.,-]+$' })
+      $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^(?=.*[0-9])[0-9.,-]+$' })
       if ($noNumber -and $vals.Count -ge 2) { $loose += $i; if ($vals.Count -gt $lBest) { $lBest = $vals.Count; $lHi = $i } }
     }
-    $hdrDoubt = ''
-    if ($hi -lt 0 -and $lHi -ge 0) {
-      $hi = $lHi
-      $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$((@($rows[$hi].Keys | Sort-Object) | ForEach-Object { $rows[$hi][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
-    } elseif ($hi -ge 0) {
-      $earlier = @($loose | Where-Object { $_ -lt $hi })
-      if ($earlier.Count -eq 0 -and $lHi -gt $hi -and $lBest -gt $best) { $earlier = @($lHi) }
-      if ($earlier.Count -gt 0) {
-        $eRow = $earlier[0]
-        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but row $($rowNum[$eRow]) could also be the header: '$((@($rows[$eRow].Keys | Sort-Object) | ForEach-Object { $rows[$eRow][$_] }) -join ' | ')'. Confirm which row is the header before using a name.)"
+    $hdrDoubt = ''; $taken = $false
+    if ($hi -lt 0 -and $lHi -ge 0) { $hi = $lHi; $taken = $true }
+    $rowText = { param($r) (@($rows[$r].Keys | Sort-Object) | ForEach-Object { ([string]$rows[$r][$_]) -replace '\s+', ' ' }) -join ' | ' }
+    if ($hi -lt 0) {
+      $hdrDoubt = "(Header row? No header row was found; the rows were read without column names. Confirm the layout before using a name.)"
+    } else {
+      # EVERY other row in the first 10 that could be the header (2+ cells, no plain number) is named, above or
+      # below the one taken, wherever the data seems to start: no rule tells a header from a row of text, so none is
+      # guessed (Gemini and Codex on #12; Codex #13 r1, r5, r6; Gemini final pass on #13). It may over-ask; the
+      # person confirms once per fingerprint.
+      $others = @($loose | Where-Object { $_ -ne $hi })
+      # Named by number only, never quoted: a resident's row may be among them, and the fingerprint already changes
+      # if any of them does (Codex #13 r6).
+      $parts = @(foreach ($eRow in $others) { "row $($rowNum[$eRow]) could also be the header" })
+      if ($taken) {
+        $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$(& $rowText $hi)'$(if ($parts.Count -gt 0) { '; ' + ($parts -join '; ') }). Confirm which row is the header before using a name.)"
+      } elseif ($parts.Count -gt 0) {
+        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but $($parts -join '; '). Confirm which row is the header before using a name.)"
       }
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
@@ -203,23 +212,12 @@ try {
       $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
       for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = (([string]$labels[$k]) -replace '\s+', ' ').Trim() }; $group[$k] = $current }
     }
-    # ONE label right above the header is a group only over the columns its merged cell spans ("Postal Address"
-    # merged over Unit and Street), never filled on to the right edge. Merged across the whole header it is the
-    # sheet's title. Not merged, it could be either: a keyed result from this sheet says so and asks
-    # (Gemini #11 r3, Codex #12 r1, Gemini #12 r1).
-    $oneLabel = ''; $span = $null
-    if ($above -and $rows[$hi - 1].Count -eq 1) {
-      $bc = [int]@($rows[$hi - 1].Keys)[0]; $br = [string]$rowNum[$hi - 1]
-      $text = (([string]@($rows[$hi - 1].Values)[0]) -replace '\s+', ' ').Trim()
-      foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
-        $ends = ([string]$mc.GetAttribute('ref')).Split(':')
-        if ($ends.Count -eq 2 -and ($ends[0] -replace '[A-Za-z]', '') -eq $br -and ($ends[1] -replace '[A-Za-z]', '') -eq $br -and (Get-ColNumber $ends[0]) -eq $bc) { $span = @($bc, (Get-ColNumber $ends[1])) }
-      }
-      $hMin = ($header.Keys | Measure-Object -Minimum).Minimum; $hMax = ($header.Keys | Measure-Object -Maximum).Maximum
-      if ($null -ne $span -and $span[1] -gt $span[0]) {
-        if (-not ($span[0] -le $hMin -and $span[1] -ge $hMax)) { for ($k = $span[0]; $k -le $span[1]; $k++) { $group[$k] = $text } }
-      } else { $oneLabel = $text }
-    }
+    # ONE label right above the header is never used as a group: it could be the sheet's title or a group over
+    # some columns, and neither its position nor a merge (made before a column was added, say) settles which.
+    # The sheet is always flagged Title or group? and Claude asks, merged across the header or not
+    # (Gemini #11 r3, Codex #12 r1, Gemini #12 r1; simplified after Gemini's final pass on #12).
+    $oneLabel = ''
+    if ($above -and $rows[$hi - 1].Count -eq 1) { $oneLabel = (([string]@($rows[$hi - 1].Values)[0]) -replace '\s+', ' ').Trim() }
     # A number is matched in the key column only, which must be exactly one column: the named one, or else
     # the ONE of $KeyNames this sheet has. A sheet with two of them (say Erf and Unit) cannot tell which number
     # was meant, so a number search there refuses and asks for keyHeader instead of guessing (Codex #11 r1);
@@ -249,12 +247,41 @@ try {
     # With keyHeader, ANY search (a number, or a unit like 305A) is an exact match in that one column only.
     $keyed = $isNumber -or [bool]$KeyHeader
     if ($hdrDoubt) { [void]$doubts.Add("'$label': $hdrDoubt") }
-    if ($oneLabel) { [void]$doubts.Add("'$label': (Title or group? The row above the header holds only '$oneLabel'. If it labels only some columns, a column under it may belong to it: confirm before using a name.)") }
+    if ($oneLabel) { [void]$doubts.Add("'$label': (Title or group? The row above the header holds only '$oneLabel'. The columns were read without it: if it labels any column, some or all, the layout is wrong. Confirm it is only the sheet's title before using a name.)") }
     # Each cell as column=value, the value quoted with any ' doubled, so a moved column or a merged label over
     # other columns changes the line and needs confirming again (Codex #12 r7).
     $colName = { param($n) $t = ''; while ($n -gt 0) { $m = ($n - 1) % 26; $t = [string][char](65 + $m) + $t; $n = [int][math]::Floor(($n - 1) / 26) }; $t }
-    $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { "$(& $colName $_)='" + ([string]$rows[$r][$_]).Replace("'", "''") + "'" }) -join ' ') }
-    if ($hi -lt 0) { [void]$layouts.Add("'$label': no header row found") }
+    # A wrapped cell (Alt+Enter) is shown on one line, its line breaks as spaces, so the line stays one line.
+    $cellsOf = { param($r) ((@($rows[$r].Keys | Sort-Object) | ForEach-Object { "$(& $colName $_)='" + ((([string]$rows[$r][$_]) -replace '\s+', ' ').Replace("'", "''")) + "'" }) -join ' ') }
+    # A fingerprint of every row the header is chosen from (the first 10 sheet rows from the first used one), on
+    # every Layout line, header found or not: any change there changes the line, so a saved confirmation never
+    # covers a layout the person has not seen (Codex #13 r2, r3). It hashes the RAW values, whitespace and all,
+    # each as row, column number and length-prefixed value, so no two different windows serialise alike; the
+    # spacing is collapsed only for display.
+    if ($rows.Count -gt 0) {
+      $win = New-Object System.Text.StringBuilder
+      for ($w = 0; $w -lt $rows.Count -and $rowNum[$w] -lt $rowNum[0] + 10; $w++) {
+        [void]$win.Append("r$($rowNum[$w]);")
+        foreach ($k in @($rows[$w].Keys | Sort-Object)) { $v = [string]$rows[$w][$k]; [void]$win.Append("c$k,$($v.Length):$v;") }
+      }
+      # Merged ranges touching the window count too, so a changed merge there changes the line on any sheet.
+      $wTop = [int]$rowNum[0]; $wBot = $wTop + 9
+      foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
+        $ref = [string]$mc.GetAttribute('ref'); $ends = $ref.Split(':')
+        $s1 = $ends[0] -replace '[^0-9]', ''; $s2 = $ends[$ends.Count - 1] -replace '[^0-9]', ''
+        if ($s1 -eq '' -or $s2 -eq '') { continue }
+        if ([math]::Min([int]$s1, [int]$s2) -le $wBot -and [math]::Max([int]$s1, [int]$s2) -ge $wTop) { [void]$win.Append("m$($ref.ToUpper());") }
+      }
+    }
+    # The fingerprint also hashes the line as shown and the sheet's Check lines, so a new script version that
+    # reads the same rows differently gives a new fingerprint and the person confirms again (Codex #13 r6).
+    $fpFor = { param($body)
+      if ($rows.Count -eq 0) { return '' }
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win.ToString() + "`n" + $body + "`n" + $hdrDoubt + "`n" + $oneLabel)) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+      "; top rows $($rowNum[0])-$([int]$rowNum[0] + 9) fingerprint $fp"
+    }
+    if ($hi -lt 0) { $nh = "'$label': no header row found"; [void]$layouts.Add($nh + (& $fpFor $nh)) }
     else {
       $lay = "'$label': header row $($rowNum[$hi]): $(& $cellsOf $hi)"
       if ($above -and $rows[$hi - 1].Count -ge 2) { $lay += "; group row $($rowNum[$hi - 1]): $(& $cellsOf ($hi - 1))" }
@@ -265,11 +292,14 @@ try {
       $bot = [int]$rowNum[$hi]; $top = $bot - 1
       $mrefs = @(foreach ($mc in $sd.SelectNodes('/s:worksheet/s:mergeCells/s:mergeCell', $sns)) {
         $ref = [string]$mc.GetAttribute('ref'); $ends = $ref.Split(':')
-        $r1 = [int]($ends[0] -replace '[A-Za-z]', ''); $r2 = [int]($ends[$ends.Count - 1] -replace '[A-Za-z]', '')
+        # Digits only, so an absolute ref ($A$1:$B$1) reads too; a ref with no row is skipped (Gemini final pass on #13).
+        $s1 = $ends[0] -replace '[^0-9]', ''; $s2 = $ends[$ends.Count - 1] -replace '[^0-9]', ''
+        if ($s1 -eq '' -or $s2 -eq '') { continue }
+        $r1 = [int]$s1; $r2 = [int]$s2
         if ([math]::Min($r1, $r2) -le $bot -and [math]::Max($r1, $r2) -ge $top) { $ref.ToUpper() }
       })
       $lay += "; merged cells: $(if ($mrefs.Count -gt 0) { $mrefs -join ', ' } else { 'none' })"
-      [void]$layouts.Add($lay)
+      [void]$layouts.Add($lay + (& $fpFor $lay))
     }
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
     if ($keyed -and $keyCols.Count -eq 0) {
@@ -280,7 +310,7 @@ try {
       # Never fall back to it silently (an ungrouped column could carry that name elsewhere): name the grouped
       # column it may have meant, so the person can confirm it and the new name is saved (Codex #11 r9).
       if ($KeyHeader) {
-        foreach ($k in @($header.Keys | Where-Object { (& $grouped $_) -and ((& $plain $_) -ieq $KeyHeader -or (& $full $_) -ieq $KeyHeader) })) {
+        foreach ($k in @($header.Keys | Where-Object { (& $grouped $_) -and (((& $plain $_) -replace '\.$', '') -ieq ($KeyHeader -replace '\.$', '') -or ((& $full $_) -replace '\.$', '') -ieq ($KeyHeader -replace '\.$', '')) })) {
           [void]$hints.Add("'$label' has the grouped column '$(& $keyLabel $k)': if that is the one meant, confirm it and search again with keyHeader '$(& $keyLabel $k)', and save that name.")
         }
       }

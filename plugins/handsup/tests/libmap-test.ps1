@@ -492,16 +492,96 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $alnum; find = '305A' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: 305A with no keyHeader matches door 305A only (not 305AB, not the e-mail 305a@)' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -notmatch 'Beta Owner' -and $o -notmatch 'Gamma Owner')
-    # Gemini #11 r3: a one-cell banner over only some columns ("Postal Address" over Unit) is a group, but a
-    # one-cell title at the left edge is not.
+    # 0.3.5: one label above the header is never used as a group, merged or not: the sheet is flagged instead
+    # (simplified after Gemini's final pass on #12: a title merged over only part of the header hid a key column).
     $ban = Join-Path $docs 'Banner.xlsx'
     New-Book $ban (('<row r="1">' + (Cell 'C1' 'Postal Address') + '</row>') + (Row 2 @('Owner', 'Email', 'Unit', 'Street')) + (Row 3 @('Banner Alice', 'a@x.test', '305', 'Main'))) -merges @{ 1 = @('C1:D1') }
     Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a "Postal Address" cell merged over Unit and Street groups them: 305 is not found, and the sheet is named as not searched with that column' ($script:lastExit -eq 0 -and $o -notmatch 'Banner Alice' -and $o -match "Not searched \(no key column\): 'Sheet1' \(its columns: Owner, Email, Postal Address Unit, Postal Address Street\)")
-    Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305'; keyHeader = 'Postal Address Unit' }
+    Check 'xlsx-lookup 0.3.5: a "Postal Address" cell merged over Unit and Street is not used as a group: the row is shown and the sheet is flagged Title or group?' ($script:lastExit -eq 0 -and $o -match 'Banner Alice' -and $o -match "matched in column 'Unit'" -and $o -match "Check sheet 'Sheet1': \(Title or group\? The row above the header holds only 'Postal Address'")
+    # Gemini #12 final P1: a title merged over only part of the header (A-C of A-D) no longer hides Unit, so Unit
+    # and Erf both count and a bare number refuses.
+    $ptl = Join-Path $docs 'Partial title.xlsx'
+    New-Book $ptl ((Row 1 @('Owners Register')) + (Row 2 @('Unit', 'Owner', 'Email', 'Erf')) + (Row 3 @('305', 'Unit Alice', 'a@x.test', '12')) + (Row 4 @('12', 'Erf Bob', 'b@x.test', '305'))) -merges @{ 1 = @('A1:C1') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $ptl; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: keyHeader "Postal Address Unit" finds the row under the merged banner' ($script:lastExit -eq 0 -and $o -match 'Banner Alice' -and $o -match "matched in column 'Postal Address Unit'")
+    Check 'xlsx-lookup 0.3.5: a title merged over part of the header hides no column: Unit and Erf both count, so a bare number refuses' ($script:lastExit -ne 0 -and $o -match 'more than one number column \(Erf, Unit\)' -and $o -notmatch 'Erf Bob' -and $o -notmatch 'Unit Alice')
+    # Gemini #12 final P2: a later row as wide as the chosen header, with a code-like cell, is flagged.
+    $eqw = Join-Path $docs 'Equal width.xlsx'
+    New-Book $eqw ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('Erf', 'Name', '2FA')) + (Row 3 @('305', 'Eq Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $eqw; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: a later row as wide as the header could also be the header and is flagged' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header")
+    # Codex #13 r1: every other row that could be the header is named, not only the first.
+    $two = Join-Path $docs 'Two candidates.xlsx'
+    New-Book $two ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('Erf', 'Name', '2FA')) + (Row 3 @('Door', 'Person', 'Q1')) + (Row 4 @('305', 'Two Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $two; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: two later rows that could be the header are both named' ($o -match "row 2 could also be the header; row 3 could also be the header")
+    # Codex #13 r2: the Layout line fingerprints the top rows, so a change to ANY of them (a later candidate after
+    # a placeholder or a year row, say) gives another line; a placeholder "-" row does not end the candidates.
+    $layOf = { param($o) ([regex]::Match($o, "Layout 'Sheet1': [^\r\n]*")).Value }
+    $fpA = Join-Path $docs 'Fingerprint A.xlsx'; $fpB = Join-Path $docs 'Fingerprint B.xlsx'
+    New-Book $fpA ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('-', '-', '-')) + (Row 3 @('Erf', 'Name', 'Notes')) + (Row 4 @('305', 'Fp Alice', 'Y')))
+    New-Book $fpB ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('-', '-', '-')) + (Row 3 @('Erf', 'Name', 'Remarks')) + (Row 4 @('305', 'Fp Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $fpA; find = '305' }; $oA = Run-Command $lookup 'powershell'; $lA = & $layOf $oA
+    Write-Req @{ script = 'xlsx-lookup'; path = $fpB; find = '305' }; $lB = & $layOf (Run-Command $lookup 'powershell')
+    Check 'xlsx-lookup 0.3.5: a change to a later candidate row changes the Layout fingerprint, and a "-" row does not hide it' ($lA -match 'fingerprint [0-9a-f]{12}' -and $lB -match 'fingerprint [0-9a-f]{12}' -and $lA -ne $lB -and $oA -match "row 3 could also be the header")
+    # Codex #13 r3: the fingerprint hashes raw values (a doubled space changes it), and a sheet with no header
+    # row carries one too.
+    $fpC = Join-Path $docs 'Fingerprint C.xlsx'
+    New-Book $fpC ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('-', '-', '-')) + (Row 3 @('Erf', 'Name', 'Notes')) + (Row 4 @('305', 'Fp  Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $fpC; find = '305' }; $lC = & $layOf (Run-Command $lookup 'powershell')
+    Check 'xlsx-lookup 0.3.5: a doubled space in a top row changes the Layout fingerprint' ($lC -match 'fingerprint [0-9a-f]{12}' -and $lC -ne $lA)
+    $nhA = Join-Path $docs 'No header A.xlsx'; $nhB = Join-Path $docs 'No header B.xlsx'
+    New-Book $nhA ((Row 1 @('Owners')) + (Row 2 @('305 Nh Alice')))
+    New-Book $nhB ((Row 1 @('Tenants')) + (Row 2 @('305 Nh Alice')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $nhA; find = 'Nh Alice' }; $nA = & $layOf (Run-Command $lookup 'powershell')
+    Write-Req @{ script = 'xlsx-lookup'; path = $nhB; find = 'Nh Alice' }; $nB = & $layOf (Run-Command $lookup 'powershell')
+    Check 'xlsx-lookup 0.3.5: a sheet with no header row still has a fingerprint, and a changed row changes it' ($nA -match 'no header row found; top rows 1-10 fingerprint [0-9a-f]{12}' -and $nB -match 'fingerprint [0-9a-f]{12}' -and $nA -ne $nB)
+    # Gemini final pass on #13.
+    $g2 = Join-Path $docs 'Year row.xlsx'
+    New-Book $g2 ((Row 1 @('Erf', 'Oakwood', 'Active')) + (Row 2 @('2026')) + (Row 3 @('Unit', 'Owner', 'Notes')) + (Row 4 @('305', 'Yr Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $g2; find = 'Yr Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: a one-cell year row does not hide a later candidate header' ($o -match "row 3 could also be the header")
+    $g3 = Join-Path $docs 'Narrow header.xlsx'
+    New-Book $g3 ((Row 1 @('Section', 'Oakwood', 'Owners', 'Register')) + (Row 2 @('Unit', 'Owner', 'Email')) + (Row 3 @('305', 'Nw Alice', 'nw@x.test')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $g3; find = 'Nw Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: a narrower row below the one taken is still named as a possible header' ($o -match "row 2 could also be the header")
+    $g4 = Join-Path $docs 'No clear header.xlsx'
+    New-Book $g4 ((Row 1 @('Unit', 'Owner', '2FA')) + (Row 2 @('Erf', 'Name', 'Q1')) + (Row 3 @('305', 'Nc Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $g4; find = 'Nc Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: with no clear header, the other candidate rows are named too' ($o -match 'No row is clearly the header; row 1 was taken' -and $o -match "row 2 could also be the header")
+    $g5 = Join-Path $docs 'Space cell.xlsx'
+    New-Book $g5 ((Row 1 @('Owners Register', ' ')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Sp Alice')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $g5; find = 'Sp Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: a cell holding only a space is empty: the title is one label and row 2 is the header' ($o -match "Layout 'Sheet1': header row 2: A='Unit' B='Owner'" -and $o -match 'Title or group\? The row above the header holds only .Owners Register.' -and $o -match '- Unit: 305 \| Owner: Sp Alice')
+    $g7 = Join-Path $docs 'Absolute merge.xlsx'
+    New-Book $g7 ((Row 1 @('Owners list')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Ab Alice'))) -merges @{ 1 = @('$A$1:$B$1') }
+    Write-Req @{ script = 'xlsx-lookup'; path = $g7; find = 'Ab Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: an absolute merge ref ($A$1:$B$1) is read, not a crash' ($script:lastExit -eq 0 -and $o -match 'merged cells: \$A\$1:\$B\$1' -and $o -match 'Ab Alice')
+    $g9 = Join-Path $docs 'All numbers.xlsx'
+    New-Book $g9 ((Row 1 @('Unit', 'Owner', '2026')) + (Row 2 @('305', 'An Alice', 'Paid')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $g9; find = 'An Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: a sheet with no header row is flagged Header row?' ($o -match "Check sheet 'Sheet1': \(Header row\? No header row was found" -and $o -match 'no header row found; top rows 1-10 fingerprint')
+    $gA = Join-Path $docs 'Offset rows.xlsx'
+    New-Book $gA ((Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Of Alice')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $gA; find = 'Of Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: the fingerprint window starts at the first used row' ($o -match 'top rows 3-12 fingerprint [0-9a-f]{12}')
+    $gB = Join-Path $docs 'Email header.xlsx'
+    New-Book $gB ((Row 1 @('Owners', 'Register', 'Active')) + (Row 2 @('Unit', 'Owner', 'contact@example.com')) + (Row 3 @('305', 'Em Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $gB; find = 'Em Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: a possible header holding an email is still named' ($o -match "row 2 could also be the header")
+    $gC = Join-Path $docs 'Email row first.xlsx'
+    New-Book $gC ((Row 1 @('Owners', 'Register', 'Active')) + (Row 2 @('Office', 'office@x.test')) + (Row 3 @('Unit', 'Owner', 'Notes')) + (Row 4 @('305', 'Ef Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $gC; find = 'Ef Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: a header after an email row is still named (Codex #13 r6)' ($o -match "row 3 could also be the header")
+    # Gemini #12 final P3: a wrapped header cell keeps the Layout line on one line.
+    $wrp = Join-Path $docs 'Wrapped layout.xlsx'
+    New-Book $wrp ((Row 1 @("Door`nno", 'Owner')) + (Row 2 @('305', 'Wrapped Owner')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $wrp; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: a wrapped header cell is shown on one line in the Layout line' ($o -match 'Wrapped Owner' -and $o -match "Layout 'Sheet1': header row 1: A='Door no' B='Owner'; merged cells: none; top rows 1-10 fingerprint [0-9a-f]{12}")
     # Gemini #12 r1: an unmerged one-cell label right of the first column is not filled on to the right edge (it
     # would group a second key column and hide it): no group, and a keyed result is flagged.
     $ind = Join-Path $docs 'Indented label.xlsx'
@@ -519,7 +599,7 @@ if ($lm.Success) {
     New-Book $mt ((Row 1 @('Owners list')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Merged Title Owner'))) -merges @{ 1 = @('A1:B1') }
     Write-Req @{ script = 'xlsx-lookup'; path = $mt; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a title merged across the whole header is neither a group nor flagged' ($script:lastExit -eq 0 -and $o -match 'Merged Title Owner' -and $o -notmatch 'Title or group')
+    Check 'xlsx-lookup 0.3.5: a label merged across the whole header is not a group, and is still flagged (it may group every column)' ($script:lastExit -eq 0 -and $o -match 'Merged Title Owner' -and $o -match '- Unit: 305 \| Owner: Merged Title Owner' -and $o -notmatch 'Owners list Unit' -and $o -match "Check sheet 'Sheet1': \(Title or group\?")
     # Gemini #12 r1: an error naming two number columns gives the real headers, and keyHeader ignores a full stop.
     $edot = Join-Path $docs 'Erf No dot.xlsx'
     New-Book $edot ((Row 1 @('Unit', 'Erf No.', 'Owner')) + (Row 2 @('1', '305', 'Dot Erf Owner')))
@@ -556,7 +636,7 @@ if ($lm.Success) {
     Check 'xlsx-lookup 0.3.4: each searched sheet prints a Layout line with its header row number and text' ($o -match "Layout 'Sheet1': header row 2: A='Ann' B='Smith' C='Yes' D='No'" -and $o -match "Layout 'Sheet2': header row 1: A='Unit' B='Owner'")
     Write-Req @{ script = 'xlsx-lookup'; path = $ban; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: the Layout line names a merged label as a group' ($o -match "Layout 'Sheet1': header row 2: A='Owner' B='Email' C='Unit' D='Street'; row 1 holds only C='Postal Address'; merged cells: C1:D1")
+    Check 'xlsx-lookup 0.3.4: the Layout line lists a one-cell label above the header and its merged range' ($o -match "Layout 'Sheet1': header row 2: A='Owner' B='Email' C='Unit' D='Street'; row 1 holds only C='Postal Address'; merged cells: C1:D1")
     # Codex #12 r7: the Layout line carries column positions, so the same header text moved gives another line,
     # and a value holding a quote is written unambiguously.
     $mov = Join-Path $docs 'Moved column.xlsx'
@@ -569,7 +649,6 @@ if ($lm.Success) {
     Check 'xlsx-lookup 0.3.4: an unmerged one-cell label is shown in the Layout line as not merged' ($o -match "row 1 holds only C='Postal Address'; merged cells: none")
     # Codex #12 r8: the same values with another merge range, or in other columns, give another Layout line;
     # a merge down (C1:C2) is listed too.
-    $layOf = { param($o) ([regex]::Match($o, "Layout 'Sheet1': [^\r\n]*")).Value }
     $mA = Join-Path $docs 'Merge CD.xlsx'; $mB = Join-Path $docs 'Merge CE.xlsx'; $mV = Join-Path $docs 'Merge down.xlsx'
     $grpRows = (('<row r="1">' + (Cell 'A1' 'Owner') + (Cell 'C1' 'Postal Address') + '</row>')) + (Row 2 @('Name', 'Email', 'Unit', 'Street', 'Code')) + (Row 3 @('Merge Ann', 'm@x.test', '305', 'Main', '7700'))
     New-Book $mA $grpRows -merges @{ 1 = @('C1:D1') }
@@ -598,7 +677,7 @@ if ($lm.Success) {
     New-Book $gch ((('<row r="1">' + (Cell 'A1' 'Unit') + (Cell 'C1' 'Owner') + '</row>')) + (Row 2 @('Erf', 'Unit', 'Name', '2FA')) + (Row 3 @('305', '12', 'Erf Alice', 'Y')) + (Row 4 @('12', '305', 'Unit Bob', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $gch; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a wider possible header below the chosen one is flagged, and the Layout shows the row taken' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header: 'Erf \| Unit \| Name \| 2FA'" -and $o -match "Layout 'Sheet1': header row 1: A='Unit' C='Owner'")
+    Check 'xlsx-lookup 0.3.4: a wider possible header below the chosen one is flagged, and the Layout shows the row taken' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header" -and $o -match "Layout 'Sheet1': header row 1: A='Unit' C='Owner'")
     # Gemini #12 final P2: an unmerged label above the header is flagged on a surname search too.
     Write-Req @{ script = 'xlsx-lookup'; path = $unm; find = 'Loose' }
     $o = Run-Command $lookup 'powershell'
@@ -615,7 +694,7 @@ if ($lm.Success) {
     New-Book $tfa ((Row 1 @('Unit', 'Owner', '2FA')) + (Row 2 @('Ann', 'Smith', 'Yes', 'No')) + (Row 3 @('305', 'Carl Owner', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $tfa; find = 'Carl' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: when a row above the chosen header could be the header, the result says Header row? and names it' ($script:lastExit -eq 0 -and $o -match 'Carl Owner' -and $o -match "Header row\? Row 2 was taken as the header, but row 1 could also be the header: 'Unit \| Owner \| 2FA'")
+    Check 'xlsx-lookup 0.3.4: when a row above the chosen header could be the header, the result says Header row? and names it' ($script:lastExit -eq 0 -and $o -match 'Carl Owner' -and $o -match "Header row\? Row 2 was taken as the header, but row 1 could also be the header")
     $tit = Join-Path $docs 'Titled.xlsx'
     New-Book $tit ((Row 1 @('Owners list')) + (Row 2 @('Owner', 'Email', 'Unit')) + (Row 3 @('Titled Bob', 'b@x.test', '305')))
     Write-Req @{ script = 'xlsx-lookup'; path = $tit; find = '305' }
@@ -626,7 +705,7 @@ if ($lm.Success) {
     New-Book $lgr ((Row 1 @('Postal Address')) + (Row 2 @('Unit', 'Street', 'Owner')) + (Row 3 @('305', 'Main', 'Postal Carol')))
     Write-Req @{ script = 'xlsx-lookup'; path = $lgr; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a left-edge one-cell label over Unit is flagged Title or group? with the matched row' ($script:lastExit -eq 0 -and $o -match 'Postal Carol' -and $o -match "Title or group\? The row above the header holds only 'Postal Address'" -and $o -match 'confirm before using a name')
+    Check 'xlsx-lookup 0.3.4: a left-edge one-cell label over Unit is flagged Title or group? with the matched row' ($script:lastExit -eq 0 -and $o -match 'Postal Carol' -and $o -match "Title or group\? The row above the header holds only 'Postal Address'" -and $o -match 'before using a name')
     # A one-cell label with a blank row between it and the header is a title: no flag.
     $gap = Join-Path $docs 'Title gap.xlsx'
     New-Book $gap ((Row 1 @('Owners list')) + (Row 3 @('Unit', 'Owner')) + (Row 4 @('305', 'Gap Owner')))
@@ -701,7 +780,9 @@ if ($lm.Success) {
     New-Book $abc ((Row 1 @('Unit', 'Owner')) + (Row 2 @('A', 'Unit A Owner')) + (Row 3 @('AB', 'Unit AB Owner')))
     Write-Req @{ script = 'xlsx-lookup'; path = $abc; find = 'A'; keyHeader = 'Unit' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.3: unit A with keyHeader matches unit A only' ($script:lastExit -eq 0 -and $o -match 'Unit A Owner' -and $o -notmatch 'Unit AB Owner')
+    # A register of text only cannot show where its header ends, so 0.3.5 names rows 2-3 as possible headers in a
+    # Check sheet line; the matched rows are still unit A only.
+    Check 'xlsx-lookup 0.3.3: unit A with keyHeader matches unit A only' ($script:lastExit -eq 0 -and $o -match '- Unit: A \| Owner: Unit A Owner' -and $o -notmatch '- Unit: AB' -and $o -match "Check sheet 'Sheet1': \(Header row\?")
     Write-Req @{ script = 'xlsx-lookup'; path = $abc; find = 'A' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: a one-letter search with no keyHeader is still refused' ($script:lastExit -ne 0 -and $o -match 'at least 2 characters' -and $o -notmatch 'Owner')
