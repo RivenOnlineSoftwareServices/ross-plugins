@@ -13,9 +13,10 @@
   The .xlsx file.
 
   Request field "Find" (see below):
-  The text to look for (for example an erf, unit or door number, or a surname). Case is ignored. A number
-  is matched in the key column only and must equal it exactly (so 12 does not match 120, nor a row whose
-  phone or arrears is 12); other text matches anywhere in a cell.
+  The text to look for (for example an erf, unit or door number, or a surname). Case is ignored. A number,
+  optionally with up to two letters (305, 305A), is matched in the key column only and must equal it exactly
+  (so 12 does not match 120, nor a row whose phone or arrears is 12); other text matches anywhere in a cell.
+  Sheets a keyed search could not look in are named in the output.
 
   Request field "KeyHeader" (see below):
   The key column's header, used for number searches. Without it, each sheet uses the one of these headers
@@ -112,11 +113,16 @@ try {
   $target = @{}
   foreach ($rel in $rels.DocumentElement.ChildNodes) { if ($rel.Attributes) { $target[$rel.GetAttribute('Id')] = $rel.GetAttribute('Target') } }
 
-  $isNumber = $Find.Trim() -match '^[0-9]+$'
+  # An identifier is a number, optionally with up to two letters (305, 305A, 12BB): it is matched exactly in the
+  # key column, never as part of another cell (an e-mail holding "305a"); a surname never looks like one (Codex #11 r2).
+  $isNumber = $Find.Trim() -match '^[0-9]+[A-Za-z]{0,2}$'
   $needle = $Find.Trim().ToLowerInvariant()
   # Output is collected and printed only at the end, after EVERY sheet's headers were checked, so an
   # ambiguous sheet refuses the whole search before any resident row is shown.
   $printed = 0; $out = New-Object System.Collections.ArrayList; $truncated = $false
+  # Sheets a keyed search could not look in (no key column): named in the output, so a single match is not
+  # taken as the only one when another sheet numbers its rows under another header (Codex #11 r2).
+  $skipped = New-Object System.Collections.ArrayList
   foreach ($sheet in $wb.SelectNodes('/s:workbook/s:sheets/s:sheet', $wns)) {
     $rid = $sheet.GetAttribute('id', $R)
     $t = $target[$rid]
@@ -166,12 +172,14 @@ try {
     # A column under a group label (Postal Address | Unit) is named with it ("Postal Address Unit"), as in the
     # output: keyHeader may name either form, but such a column is never picked automatically (Gemini on #11).
     $plain = { param($k) ([string]$header[$k]).Trim() }
-    $full = { param($k) $h = & $plain $k; if ($group.ContainsKey($k) -and $group[$k] -and -not $h.StartsWith($group[$k], [System.StringComparison]::OrdinalIgnoreCase)) { "$($group[$k]) $h" } else { $h } }
+    # Whether a column is grouped is kept apart from how its label reads: group "Unit" over "Unit no" is still grouped (Codex #11 r2).
+    $grouped = { param($k) [bool]($group.ContainsKey($k) -and $group[$k]) }
+    $full = { param($k) $h = & $plain $k; if ((& $grouped $k) -and -not $h.StartsWith($group[$k], [System.StringComparison]::OrdinalIgnoreCase)) { "$($group[$k]) $h" } else { $h } }
     $keyCols = @(); $keyName = ''
     if ($KeyHeader) {
       $keyCols = @($header.Keys | Where-Object { (& $plain $_) -ieq $KeyHeader -or (& $full $_) -ieq $KeyHeader }); $keyName = $KeyHeader
     } else {
-      $auto = { param($kn) @($header.Keys | Where-Object { (& $full $_) -ieq $kn }) }
+      $auto = { param($kn) @($header.Keys | Where-Object { -not (& $grouped $_) -and (& $plain $_) -ieq $kn }) }
       $found = @($KeyNames | Where-Object { (& $auto $_).Count -gt 0 })
       if ($found.Count -gt 1 -and $isNumber) { throw "Sheet '$($sheet.GetAttribute('name'))' has more than one number column ($($found -join ', ')), so '$Find' could be any of them. Ask which is meant and search again with keyHeader." }
       if ($found.Count -ge 1) { $keyName = $found[0]; $keyCols = & $auto $keyName }
@@ -179,7 +187,7 @@ try {
     # With keyHeader, ANY search (a number, or a unit like 305A) is an exact match in that one column only.
     $keyed = $isNumber -or [bool]$KeyHeader
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
-    if ($keyed -and $keyCols.Count -eq 0) { continue }
+    if ($keyed -and $keyCols.Count -eq 0) { [void]$skipped.Add($sheet.GetAttribute('name')); continue }
     $shown = $false
     # Pass 2: rows below the header that contain the term.
     for ($i = $hi + 1; $i -lt $rows.Count -and -not $truncated; $i++) {
@@ -206,9 +214,10 @@ try {
   }
   $out | ForEach-Object { Write-Output $_ }
   if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown. Search for something more specific before relying on this list.)" }
+  if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $(($skipped | ForEach-Object { "'$_'" }) -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
   if ($printed -eq 0) {
     if ($KeyHeader) { Write-Output "No row has $KeyHeader '$Find' (only sheets with exactly one '$KeyHeader' column are searched)." }
-    elseif ($isNumber) { Write-Output "No row has number '$Find' in its key column (a sheet's key column is its one ungrouped column headed $($KeyNames -join ', '); under another header, or under a group label, name it with keyHeader)." }
+    elseif ($isNumber) { Write-Output "No row has '$Find' in its key column (a sheet's key column is its one ungrouped column headed $($KeyNames -join ', '); under another header, or under a group label, name it with keyHeader)." }
     else { Write-Output "No row contains '$Find'." }
   }
 } finally { $zip.Dispose(); $fs.Dispose() }

@@ -447,7 +447,7 @@ if ($lm.Success) {
     Check 'xlsx-lookup 0.3.3: door 30 matches its own row only (not floor 30 or door 3050)' ($script:lastExit -eq 0 -and $o -match 'Thirty' -and $o -notmatch 'Tenfold' -and $o -notmatch 'Ordiforce')
     Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '999' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.3: an unknown door says no row has it, naming the key columns (exit 0)' ($script:lastExit -eq 0 -and $o -match "No row has number '999'" -and $o -match 'Door no')
+    Check 'xlsx-lookup 0.3.3: an unknown door says no row has it, naming the key columns (exit 0)' ($script:lastExit -eq 0 -and $o -match "No row has '999'" -and $o -match 'Door no')
     Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '30'; keyHeader = 'Floor' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: a named keyHeader is the only column searched' ($script:lastExit -eq 0 -and $o -match 'Tenfold' -and $o -notmatch 'Thirty' -and $o -notmatch 'Ordiforce')
@@ -479,10 +479,29 @@ if ($lm.Success) {
     New-Book $grp ((Row 1 @('Owner', 'Postal Address')) + (Row 2 @('Name', 'Unit', 'Code')) + (Row 3 @('Right Grouped', '9', '7700')) + (Row 4 @('Wrong Grouped', '305', '8001')))
     Write-Req @{ script = 'xlsx-lookup'; path = $grp; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.3: a grouped "Postal Address Unit" column is not used as the key by itself' ($script:lastExit -eq 0 -and $o -match "No row has number '305'" -and $o -notmatch 'Wrong Grouped')
+    Check 'xlsx-lookup 0.3.3: a grouped "Postal Address Unit" column is not used as the key by itself' ($script:lastExit -eq 0 -and $o -match "No row has '305'" -and $o -notmatch 'Wrong Grouped')
     Write-Req @{ script = 'xlsx-lookup'; path = $grp; find = '9'; keyHeader = 'Postal Address Unit' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: keyHeader may name a grouped column by its full name' ($script:lastExit -eq 0 -and $o -match 'Right Grouped' -and $o -notmatch 'Wrong Grouped')
+    # Codex #11 r2: a lettered unit WITHOUT keyHeader is still an exact key-column match, never part of an e-mail.
+    Write-Req @{ script = 'xlsx-lookup'; path = $alnum; find = '305A' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: 305A with no keyHeader matches door 305A only (not 305AB, not the e-mail 305a@)' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -notmatch 'Beta Owner')
+    # Codex #11 r2: a group label that is a prefix of the header ("Unit" over "Unit no") still makes the column grouped.
+    $pre = Join-Path $docs 'Prefix group.xlsx'
+    New-Book $pre ((Row 1 @('Unit', 'Owner')) + (Row 2 @('Unit no', 'Name', 'Phone')) + (Row 3 @('41', 'Prefix Owner', '0821')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $pre; find = '41' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: "Unit no" under the group "Unit" is not picked by itself' ($script:lastExit -eq 0 -and $o -match "No row has '41'" -and $o -notmatch 'Prefix Owner')
+    # Codex #11 r2: a keyed search names the sheets it could not look in, so one match is not taken as the only one.
+    $two = Join-Path $docs 'Two numberings.xlsx'
+    New-Book $two @(((Row 1 @('Unit', 'Owner')) + (Row 2 @('5', 'Sheet One Owner'))), ((Row 1 @('Door no', 'Owner')) + (Row 2 @('5', 'Sheet Two Owner'))))
+    Write-Req @{ script = 'xlsx-lookup'; path = $two; find = '5'; keyHeader = 'Unit' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: keyHeader Unit finds sheet one and says Sheet2 was not searched' ($script:lastExit -eq 0 -and $o -match 'Sheet One Owner' -and $o -notmatch 'Sheet Two Owner' -and $o -match "Not searched \(no 'Unit' column\): 'Sheet2'")
+    Write-Req @{ script = 'xlsx-lookup'; path = $two; find = '5' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: with no keyHeader each sheet uses its own key column, so both owners show' ($script:lastExit -eq 0 -and $o -match 'Sheet One Owner' -and $o -match 'Sheet Two Owner' -and $o -notmatch 'Not searched')
     # Every recognised header works on its own (none of these is "Erf", so the old script found nothing).
     foreach ($kh in @('Unit', 'Unit no', 'Door', 'Section', 'Section no', 'Stand')) {
         $one = Join-Path $docs "Key $kh.xlsx"
