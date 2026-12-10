@@ -512,6 +512,12 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $eqw; find = '305' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.5: a later row as wide as the header could also be the header and is flagged' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header: 'Erf \| Name \| 2FA'")
+    # Codex #13 r1: every other row that could be the header is named, not only the first.
+    $two = Join-Path $docs 'Two candidates.xlsx'
+    New-Book $two ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('Erf', 'Name', '2FA')) + (Row 3 @('Door', 'Person', 'Q1')) + (Row 4 @('305', 'Two Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $two; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: two later rows that could be the header are both named' ($o -match "row 2 could also be the header: 'Erf \| Name \| 2FA'; row 3 could also be the header: 'Door \| Person \| Q1'")
     # Gemini #12 final P3: a wrapped header cell keeps the Layout line on one line.
     $wrp = Join-Path $docs 'Wrapped layout.xlsx'
     New-Book $wrp ((Row 1 @("Door`nno", 'Owner')) + (Row 2 @('305', 'Wrapped Owner')))
@@ -535,7 +541,7 @@ if ($lm.Success) {
     New-Book $mt ((Row 1 @('Owners list')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Merged Title Owner'))) -merges @{ 1 = @('A1:B1') }
     Write-Req @{ script = 'xlsx-lookup'; path = $mt; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a title merged across the whole header is neither a group nor flagged' ($script:lastExit -eq 0 -and $o -match 'Merged Title Owner' -and $o -notmatch 'Title or group')
+    Check 'xlsx-lookup 0.3.5: a label merged across the whole header is not a group, and is still flagged (it may group every column)' ($script:lastExit -eq 0 -and $o -match 'Merged Title Owner' -and $o -match "Check sheet 'Sheet1': \(Title or group\?")
     # Gemini #12 r1: an error naming two number columns gives the real headers, and keyHeader ignores a full stop.
     $edot = Join-Path $docs 'Erf No dot.xlsx'
     New-Book $edot ((Row 1 @('Unit', 'Erf No.', 'Owner')) + (Row 2 @('1', '305', 'Dot Erf Owner')))
@@ -717,7 +723,9 @@ if ($lm.Success) {
     New-Book $abc ((Row 1 @('Unit', 'Owner')) + (Row 2 @('A', 'Unit A Owner')) + (Row 3 @('AB', 'Unit AB Owner')))
     Write-Req @{ script = 'xlsx-lookup'; path = $abc; find = 'A'; keyHeader = 'Unit' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.3: unit A with keyHeader matches unit A only' ($script:lastExit -eq 0 -and $o -match 'Unit A Owner' -and $o -notmatch 'Unit AB Owner')
+    # A register of text only cannot show where its header ends, so 0.3.5 names rows 2-3 as possible headers in a
+    # Check sheet line; the matched rows are still unit A only.
+    Check 'xlsx-lookup 0.3.3: unit A with keyHeader matches unit A only' ($script:lastExit -eq 0 -and $o -match '- Unit: A \| Owner: Unit A Owner' -and $o -notmatch '- Unit: AB' -and $o -match "Check sheet 'Sheet1': \(Header row\?")
     Write-Req @{ script = 'xlsx-lookup'; path = $abc; find = 'A' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: a one-letter search with no keyHeader is still refused' ($script:lastExit -ne 0 -and $o -match 'at least 2 characters' -and $o -notmatch 'Owner')
