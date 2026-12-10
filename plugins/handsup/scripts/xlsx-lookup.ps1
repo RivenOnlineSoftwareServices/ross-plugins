@@ -226,7 +226,7 @@ try {
     if ($hi -lt 0) {
       $hdrDoubt = "(Header row? No header row was found; this sheet cannot be read reliably by column. Confirm that it holds no row to use before using a name; if it does, the layout is wrong.)"
     } else {
-      # EVERY other row in the window that could be the header (2+ cells, no plain number) is named, above or
+      # EVERY other row in the first 10 that could be the header (2+ cells, no plain number; a row past the 10th is named below with the other unread rows) is named, above or
       # below the one taken, wherever the data seems to start: no rule tells a header from a row of text, so none is
       # guessed (Gemini and Codex on #12; Codex #13 r1, r5, r6; Gemini final pass on #13). It may over-ask; the
       # person confirms once per fingerprint.
