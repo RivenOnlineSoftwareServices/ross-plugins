@@ -13,12 +13,17 @@
   The .xlsx file.
 
   Request field "Find" (see below):
-  The text to look for (for example an erf number or a surname). Case is ignored. A number is an erf:
-  only the key column (-KeyHeader) is searched and must equal it exactly (so erf 12 does not match 120,
-  nor a row whose phone or arrears is 12); other text matches anywhere in a cell.
+  The text to look for (for example an erf, unit or door number, or a surname). Case is ignored. A number,
+  optionally with up to two letters (305, 305A), is matched in the key column only and must equal it exactly
+  (so 12 does not match 120, nor a row whose phone or arrears is 12); other text matches anywhere in a cell.
+  Sheets a keyed search could not look in are named in the output.
 
   Request field "KeyHeader" (see below):
-  The key column's header (default "Erf"), used for number searches.
+  The key column's header, used for number searches. Without it, each sheet uses the one of these headers
+  it has: Erf, Unit, Unit no, Door, Door no, Section, Section no, Stand (a sectional scheme numbers its
+  units or doors, an estate its erven). A sheet with two of them refuses a number search: name one. A column
+  under a group label is never picked by itself. With KeyHeader, every search (a number or a unit such as
+  305A) is an exact match in that column only.
 
   Request field "Max" (see below):
   The most matching rows to print (default 10).
@@ -26,7 +31,8 @@
 .OUTPUTS
   Per sheet with matches: "Sheet: <name>", the header row, then each matching row as "Header: value" pairs.
 #>
-$Path = ''; $Find = ''; $KeyHeader = 'Erf'; $Max = 10
+$Path = ''; $Find = ''; $KeyHeader = ''; $Max = 10
+$KeyNames = @('Erf', 'Unit', 'Unit no', 'Door', 'Door no', 'Section', 'Section no', 'Stand')
 $ErrorActionPreference = 'Stop'
 # The command line carries no inputs (text typed into a command can break out of
 # its quotes): with no parameters the inputs come from the request file Claude
@@ -38,7 +44,15 @@ if ($true) {
   if (-not $req.Ok) { Stop-Request $req.Error }
   $d = $req.Data
   $Path = [string]$d.path; $Find = [string]$d.find
-  if ($d.keyHeader) { $KeyHeader = [string]$d.keyHeader }
+  # Checked as given, BEFORE trimming, so a control character at either end is refused too (Codex #11 r1).
+  # It must be text: a number, list, object or true/false is refused, as is one that is blank once trimmed (Gemini on #11).
+  if ($d.PSObject.Properties.Name -contains 'keyHeader' -and $null -ne $d.keyHeader) {
+    if ($d.keyHeader -isnot [string]) { Stop-Request 'keyHeader must be text' }
+    $kh = [string]$d.keyHeader
+    if ($kh.Length -gt 50 -or $kh -match '[\x00-\x1F\x7F-\x9F]') { Stop-Request 'keyHeader must be up to 50 characters with no control characters' }
+    $KeyHeader = $kh.Trim()
+    if (-not $KeyHeader) { Stop-Request 'keyHeader must not be blank' }
+  }
   if ($d.PSObject.Properties.Name -contains 'max') {
     # Checked before any cast: only a whole number from 1 to 50 is accepted.
     $m = $d.max
@@ -56,11 +70,15 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $S = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main'
 $R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 # Any erf number may be searched; text needs at least 2 characters so a search cannot list the register.
-if ($Find.Trim() -notmatch '^[0-9]+$' -and $Find.Trim().Length -lt 2) { throw 'Search for at least 2 characters.' }
+if (-not $Find.Trim()) { throw 'Search for something: the search text is blank.' }
+# With keyHeader the match is exact in one column, so a one-letter unit (A, B) cannot list the register (Gemini #11 r2).
+if (-not $KeyHeader -and $Find.Trim() -notmatch '^[0-9]+$' -and $Find.Trim().Length -lt 2) { throw 'Search for at least 2 characters.' }
 
 # Loads XML without resolving any external entity.
 function Read-Xml($zip, [string]$name) {
   $e = $zip.GetEntry($name)
+  # Zip names are case-sensitive but Excel's relationship targets are not always written in the same case.
+  if ($null -eq $e) { $e = $zip.Entries | Where-Object { $_.FullName -ieq $name } | Select-Object -First 1 }
   if ($null -eq $e) { return $null }
   $rd = New-Object System.IO.StreamReader($e.Open(), [System.Text.Encoding]::UTF8)
   try { $t = $rd.ReadToEnd() } finally { $rd.Dispose() }
@@ -99,18 +117,29 @@ try {
   $target = @{}
   foreach ($rel in $rels.DocumentElement.ChildNodes) { if ($rel.Attributes) { $target[$rel.GetAttribute('Id')] = $rel.GetAttribute('Target') } }
 
-  $isNumber = $Find.Trim() -match '^[0-9]+$'
+  # An identifier is a number, optionally with up to two letters (305, 305A, 12BB): it is matched exactly in the
+  # key column, never as part of another cell (an e-mail holding "305a"); a surname never looks like one (Codex #11 r2).
+  $isNumber = $Find.Trim() -match '^[0-9]+[A-Za-z]{0,2}$'
   $needle = $Find.Trim().ToLowerInvariant()
   # Output is collected and printed only at the end, after EVERY sheet's headers were checked, so an
   # ambiguous sheet refuses the whole search before any resident row is shown.
   $printed = 0; $out = New-Object System.Collections.ArrayList; $truncated = $false
+  # Sheets a keyed search could not look in (no key column): named in the output, so a single match is not
+  # taken as the only one when another sheet numbers its rows under another header (Codex #11 r2).
+  $skipped = New-Object System.Collections.ArrayList
+  # Sheets that could not be opened are named in the output, never dropped silently (Gemini #11 r2).
+  $unreadable = New-Object System.Collections.ArrayList
+  $hints = New-Object System.Collections.ArrayList
   foreach ($sheet in $wb.SelectNodes('/s:workbook/s:sheets/s:sheet', $wns)) {
     $rid = $sheet.GetAttribute('id', $R)
+    # A hidden sheet is often an old list: it is searched, but marked so a former owner is not taken as current.
+    $label = $sheet.GetAttribute('name'); if ($sheet.GetAttribute('state') -in @('hidden', 'veryHidden')) { $label += ' (hidden)' }
     $t = $target[$rid]
-    if (-not $t) { continue }
-    $entry = if ($t.StartsWith('/')) { $t.TrimStart('/') } else { 'xl/' + $t }
+    if (-not $t) { [void]$unreadable.Add($label); continue }
+    $t = $t.Replace([string][char]92, '/')
+    $entry = if ($t.StartsWith('/')) { $t.TrimStart('/') } elseif ($t.StartsWith('xl/', [System.StringComparison]::OrdinalIgnoreCase)) { $t } else { 'xl/' + $t }
     $sd = Read-Xml $zip $entry
-    if ($null -eq $sd) { continue }
+    if ($null -eq $sd) { [void]$unreadable.Add($label); continue }
     $sns = New-Object System.Xml.XmlNamespaceManager($sd.NameTable); $sns.AddNamespace('s', $S)
     # Pass 1: every non-empty row as column number -> text, keeping its sheet row number ($rowNum) so the
     # header and group rows are chosen by the same physical-row rule as xlsx-update.ps1.
@@ -144,19 +173,54 @@ try {
     if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $rowNum[$hi] - 1 -and $rows[$hi - 1].Count -ge 2) {
       $labels = $rows[$hi - 1]; $current = ''
       $maxCol = (@($header.Keys) + @($labels.Keys) | Measure-Object -Maximum).Maximum
-      for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = ([string]$labels[$k]).Trim() }; $group[$k] = $current }
+      for ($k = 1; $k -le $maxCol; $k++) { if ($labels.ContainsKey($k)) { $current = (([string]$labels[$k]) -replace '\s+', ' ').Trim() }; $group[$k] = $current }
     }
-    # A number is an erf: it is matched in the key column only, which must be exactly one column.
-    $keyCols = @($header.Keys | Where-Object { ([string]$header[$_]).Trim() -ieq $KeyHeader })
-    if ($keyCols.Count -gt 1) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$KeyHeader', so its rows cannot be told apart. Fix the headers first." }
-    if ($isNumber -and $keyCols.Count -eq 0) { continue }
+    # A number is matched in the key column only, which must be exactly one column: the named one, or else
+    # the ONE of $KeyNames this sheet has. A sheet with two of them (say Erf and Unit) cannot tell which number
+    # was meant, so a number search there refuses and asks for keyHeader instead of guessing (Codex #11 r1);
+    # nor can a sheet with two columns of the key's name.
+    # A column under a group label (Postal Address | Unit) is named with it ("Postal Address Unit"), as in the
+    # output. keyHeader must name it with its group in front ($keyLabel), so "Unit" never reaches a postal-address Unit (Gemini #11 r2),
+    # and such a column is never picked automatically (Gemini on #11).
+    # A header wrapped onto two lines in Excel (Alt+Enter) reads as one line: "Door<newline>no" is "Door no".
+    $plain = { param($k) (([string]$header[$k]) -replace '\s+', ' ').Trim() }
+    # Whether a column is grouped is kept apart from how its label reads: group "Unit" over "Unit no" is still grouped (Codex #11 r2).
+    $grouped = { param($k) [bool]($group.ContainsKey($k) -and $group[$k]) }
+    $full = { param($k) $h = & $plain $k; if ((& $grouped $k) -and -not $h.StartsWith($group[$k], [System.StringComparison]::OrdinalIgnoreCase)) { "$($group[$k]) $h" } else { $h } }
+    # The name keyHeader must use: a grouped column ALWAYS carries its group, even when the header already starts
+    # with it ("Unit" under group "Unit" is "Unit Unit"), so it can never be confused with an ungrouped Unit (Codex #11 r8).
+    $keyLabel = { param($k) $h = & $plain $k; if (& $grouped $k) { "$($group[$k]) $h" } else { $h } }
+    $keyCols = @(); $keyName = ''
+    if ($KeyHeader) {
+      $keyCols = @($header.Keys | Where-Object { (& $keyLabel $_) -ieq $KeyHeader }); $keyName = $KeyHeader
+    } else {
+      $auto = { param($kn) @($header.Keys | Where-Object { -not (& $grouped $_) -and (& $plain $_) -ieq $kn }) }
+      $found = @($KeyNames | Where-Object { (& $auto $_).Count -gt 0 })
+      if ($found.Count -gt 1 -and $isNumber) { throw "Sheet '$($sheet.GetAttribute('name'))' has more than one number column ($($found -join ', ')), so '$Find' could be any of them. Ask which is meant and search again with keyHeader." }
+      if ($found.Count -ge 1) { $keyName = $found[0]; $keyCols = & $auto $keyName }
+    }
+    # With keyHeader, ANY search (a number, or a unit like 305A) is an exact match in that one column only.
+    $keyed = $isNumber -or [bool]$KeyHeader
+    if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
+    if ($keyed -and $keyCols.Count -eq 0) {
+      [void]$skipped.Add($label)
+      # A keyHeader saved under the older naming ("Unit no" for "Unit no" under the group "Unit") no longer matches.
+      # Never fall back to it silently (an ungrouped column could carry that name elsewhere): name the grouped
+      # column it may have meant, so the person can confirm it and the new name is saved (Codex #11 r9).
+      if ($KeyHeader) {
+        foreach ($k in @($header.Keys | Where-Object { (& $grouped $_) -and ((& $plain $_) -ieq $KeyHeader -or (& $full $_) -ieq $KeyHeader) })) {
+          [void]$hints.Add("'$label' has the grouped column '$(& $keyLabel $k)': if that is the one meant, confirm it and search again with keyHeader '$(& $keyLabel $k)', and save that name.")
+        }
+      }
+      continue
+    }
     $shown = $false
     # Pass 2: rows below the header that contain the term.
     for ($i = $hi + 1; $i -lt $rows.Count -and -not $truncated; $i++) {
       $cells = $rows[$i]
       $hit = $false
-      if ($isNumber) {
-        $hit = $cells.ContainsKey($keyCols[0]) -and ([string]$cells[$keyCols[0]]).Trim() -eq $needle
+      if ($keyed) {
+        $hit = $cells.ContainsKey($keyCols[0]) -and ([string]$cells[$keyCols[0]]).Trim().ToLowerInvariant() -eq $needle
       } else {
         foreach ($val in $cells.Values) {
           if (([string]$val).Trim().ToLowerInvariant().Contains($needle)) { $hit = $true; break }
@@ -164,9 +228,13 @@ try {
       }
       if (-not $hit) { continue }
       if ($printed -ge $Max) { $truncated = $true; break }
-      if (-not $shown) { [void]$out.Add("Sheet: $($sheet.GetAttribute('name'))"); $shown = $true }
+      if (-not $shown) {
+        [void]$out.Add("Sheet: $label"); $shown = $true
+        # Says which column the number was matched in, so it can be checked against the kind of number asked for.
+        if ($keyed) { [void]$out.Add("(matched in column '$(& $keyLabel $keyCols[0])')") }
+      }
       $pairs = foreach ($k in ($cells.Keys | Sort-Object)) {
-        $h = if ($header.ContainsKey($k)) { ([string]$header[$k]).Trim() } else { "Column $k" }
+        $h = if ($header.ContainsKey($k)) { & $plain $k } else { "Column $k" }
         if ($group.ContainsKey($k) -and $group[$k] -and -not $h.StartsWith($group[$k], [System.StringComparison]::OrdinalIgnoreCase)) { $h = "$($group[$k]) $h" }
         "${h}: $($cells[$k])"
       }
@@ -176,8 +244,12 @@ try {
   }
   $out | ForEach-Object { Write-Output $_ }
   if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown. Search for something more specific before relying on this list.)" }
+  if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $(($skipped | ForEach-Object { "'$_'" }) -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
+  foreach ($h in $hints) { Write-Output "Not the same name: $h" }
+  if ($unreadable.Count -gt 0) { Write-Output "Could not read: $(($unreadable | ForEach-Object { "'$_'" }) -join ', '). These sheets were not searched, so the result above may be incomplete." }
   if ($printed -eq 0) {
-    if ($isNumber) { Write-Output "No row has $KeyHeader '$Find' (only sheets with exactly one '$KeyHeader' column are searched for numbers)." }
+    if ($KeyHeader) { Write-Output "No row has $KeyHeader '$Find' (only sheets with exactly one '$KeyHeader' column are searched)." }
+    elseif ($isNumber) { Write-Output "No row has '$Find' in its key column (a sheet's key column is its one ungrouped column headed $($KeyNames -join ', '); under another header, or under a group label, name it with keyHeader)." }
     else { Write-Output "No row contains '$Find'." }
   }
 } finally { $zip.Dispose(); $fs.Dispose() }
