@@ -175,10 +175,10 @@ try {
     $hi = -1; $best = 0; $loose = @(); $lBest = 0; $lHi = -1
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
-      $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^[0-9.,-]+$' -or $cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
+      $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^(?=.*[0-9])[0-9.,-]+$' -or $cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
       # A header has 2+ cells, so a one-cell title above a code-like header never wins (Codex #12 r3).
       if ($allText -and $vals.Count -ge 2 -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
-      $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^[0-9.,-]+$' })
+      $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^(?=.*[0-9])[0-9.,-]+$' })
       if ($noNumber -and $vals.Count -ge 2) { $loose += $i; if ($vals.Count -gt $lBest) { $lBest = $vals.Count; $lHi = $i } }
     }
     $hdrDoubt = ''
@@ -192,7 +192,7 @@ try {
       # Rows below count only before the data starts (the first row holding a plain number or an email), so a
       # resident's row is never offered as a header.
       $dataAt = $rows.Count
-      for ($j = $hi + 1; $j -lt $rows.Count; $j++) { if (@($rows[$j].Values | Where-Object { $cv = ([string]$_).Trim(); $cv -match '^[0-9.,-]+$' -or $cv -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' }).Count -gt 0) { $dataAt = $j; break } }
+      for ($j = $hi + 1; $j -lt $rows.Count; $j++) { if (@($rows[$j].Values | Where-Object { $cv = ([string]$_).Trim(); ($cv -match '^[0-9.,-]+$' -and $cv -match '[0-9]') -or $cv -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' }).Count -gt 0) { $dataAt = $j; break } }
       $others = @($loose | Where-Object { $_ -lt $hi -or ($_ -gt $hi -and $_ -lt $dataAt -and @($rows[$_].Values).Count -ge $best) })
       if ($others.Count -gt 0) {
         $parts = foreach ($eRow in $others) { "row $($rowNum[$eRow]) could also be the header: '$((@($rows[$eRow].Keys | Sort-Object) | ForEach-Object { ([string]$rows[$eRow][$_]) -replace '\s+', ' ' }) -join ' | ')'" }
@@ -276,6 +276,13 @@ try {
         if ([math]::Min($r1, $r2) -le $bot -and [math]::Max($r1, $r2) -ge $top) { $ref.ToUpper() }
       })
       $lay += "; merged cells: $(if ($mrefs.Count -gt 0) { $mrefs -join ', ' } else { 'none' })"
+      # A fingerprint of every row the header is chosen from (the first 10 sheet rows from the first used one):
+      # any change there, to any candidate or heading row, changes the line, so a saved confirmation never covers
+      # a layout the person has not seen (Codex #13 r2).
+      $win = (@(for ($w = 0; $w -lt $rows.Count -and $rowNum[$w] -lt $rowNum[0] + 10; $w++) { "$($rowNum[$w]):" + (& $cellsOf $w) }) -join "`n")
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win)) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+      $lay += "; top rows $($rowNum[0])-$($rowNum[0] + 9) fingerprint $fp"
       [void]$layouts.Add($lay)
     }
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }

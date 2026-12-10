@@ -518,12 +518,21 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $two; find = '305' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.5: two later rows that could be the header are both named' ($o -match "row 2 could also be the header: 'Erf \| Name \| 2FA'; row 3 could also be the header: 'Door \| Person \| Q1'")
+    # Codex #13 r2: the Layout line fingerprints the top rows, so a change to ANY of them (a later candidate after
+    # a placeholder or a year row, say) gives another line; a placeholder "-" row does not end the candidates.
+    $layOf = { param($o) ([regex]::Match($o, "Layout 'Sheet1': [^\r\n]*")).Value }
+    $fpA = Join-Path $docs 'Fingerprint A.xlsx'; $fpB = Join-Path $docs 'Fingerprint B.xlsx'
+    New-Book $fpA ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('-', '-', '-')) + (Row 3 @('Erf', 'Name', '2FA')) + (Row 4 @('305', 'Fp Alice', 'Y')))
+    New-Book $fpB ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('-', '-', '-')) + (Row 3 @('Erf', 'Name', '3FA')) + (Row 4 @('305', 'Fp Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $fpA; find = '305' }; $oA = Run-Command $lookup 'powershell'; $lA = & $layOf $oA
+    Write-Req @{ script = 'xlsx-lookup'; path = $fpB; find = '305' }; $lB = & $layOf (Run-Command $lookup 'powershell')
+    Check 'xlsx-lookup 0.3.5: a change to a later candidate row changes the Layout fingerprint, and a "-" row does not hide it' ($lA -match 'fingerprint [0-9a-f]{12}' -and $lB -match 'fingerprint [0-9a-f]{12}' -and $lA -ne $lB -and $oA -match "row 3 could also be the header: 'Erf \| Name \| 2FA'")
     # Gemini #12 final P3: a wrapped header cell keeps the Layout line on one line.
     $wrp = Join-Path $docs 'Wrapped layout.xlsx'
     New-Book $wrp ((Row 1 @("Door`nno", 'Owner')) + (Row 2 @('305', 'Wrapped Owner')))
     Write-Req @{ script = 'xlsx-lookup'; path = $wrp; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: a wrapped header cell is shown on one line in the Layout line' ($o -match 'Wrapped Owner' -and $o -match "Layout 'Sheet1': header row 1: A='Door no' B='Owner'; merged cells: none")
+    Check 'xlsx-lookup 0.3.5: a wrapped header cell is shown on one line in the Layout line' ($o -match 'Wrapped Owner' -and $o -match "Layout 'Sheet1': header row 1: A='Door no' B='Owner'; merged cells: none; top rows 1-10 fingerprint [0-9a-f]{12}")
     # Gemini #12 r1: an unmerged one-cell label right of the first column is not filled on to the right edge (it
     # would group a second key column and hide it): no group, and a keyed result is flagged.
     $ind = Join-Path $docs 'Indented label.xlsx'
@@ -541,7 +550,7 @@ if ($lm.Success) {
     New-Book $mt ((Row 1 @('Owners list')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Merged Title Owner'))) -merges @{ 1 = @('A1:B1') }
     Write-Req @{ script = 'xlsx-lookup'; path = $mt; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: a label merged across the whole header is not a group, and is still flagged (it may group every column)' ($script:lastExit -eq 0 -and $o -match 'Merged Title Owner' -and $o -match "Check sheet 'Sheet1': \(Title or group\?")
+    Check 'xlsx-lookup 0.3.5: a label merged across the whole header is not a group, and is still flagged (it may group every column)' ($script:lastExit -eq 0 -and $o -match 'Merged Title Owner' -and $o -match '- Unit: 305 \| Owner: Merged Title Owner' -and $o -notmatch 'Owners list Unit' -and $o -match "Check sheet 'Sheet1': \(Title or group\?")
     # Gemini #12 r1: an error naming two number columns gives the real headers, and keyHeader ignores a full stop.
     $edot = Join-Path $docs 'Erf No dot.xlsx'
     New-Book $edot ((Row 1 @('Unit', 'Erf No.', 'Owner')) + (Row 2 @('1', '305', 'Dot Erf Owner')))
@@ -591,7 +600,6 @@ if ($lm.Success) {
     Check 'xlsx-lookup 0.3.4: an unmerged one-cell label is shown in the Layout line as not merged' ($o -match "row 1 holds only C='Postal Address'; merged cells: none")
     # Codex #12 r8: the same values with another merge range, or in other columns, give another Layout line;
     # a merge down (C1:C2) is listed too.
-    $layOf = { param($o) ([regex]::Match($o, "Layout 'Sheet1': [^\r\n]*")).Value }
     $mA = Join-Path $docs 'Merge CD.xlsx'; $mB = Join-Path $docs 'Merge CE.xlsx'; $mV = Join-Path $docs 'Merge down.xlsx'
     $grpRows = (('<row r="1">' + (Cell 'A1' 'Owner') + (Cell 'C1' 'Postal Address') + '</row>')) + (Row 2 @('Name', 'Email', 'Unit', 'Street', 'Code')) + (Row 3 @('Merge Ann', 'm@x.test', '305', 'Main', '7700'))
     New-Book $mA $grpRows -merges @{ 1 = @('C1:D1') }
