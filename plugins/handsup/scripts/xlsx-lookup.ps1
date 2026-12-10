@@ -179,7 +179,7 @@ try {
     # Codex #12 r1). No rule can always tell a header from a row of text, so the choice is checked: if a row above
     # the chosen header could also be the header (2+ cells, no plain number), or no row clearly is one, the result
     # says so and Claude asks which row is the header (Codex #12 r2).
-    $hi = -1; $best = 0; $loose = @(); $lBest = 0; $lHi = -1; $single = @()
+    $hi = -1; $best = 0; $loose = @(); $lBest = 0; $lHi = -1; $winRows = @()
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
       $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^(?=.*[0-9])[0-9.,-]+$' -or $cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
@@ -187,8 +187,7 @@ try {
       if ($allText -and $vals.Count -ge 2 -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
       $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^(?=.*[0-9])[0-9.,-]+$' })
       if ($noNumber -and $vals.Count -ge 2) { $loose += $i; if ($vals.Count -gt $lBest) { $lBest = $vals.Count; $lHi = $i } }
-      # Any one-cell row, a number too: a label such as a year may be stored or typed as one (Codex r3 on #14).
-      if ($vals.Count -eq 1) { $single += $i }
+      $winRows += $i
     }
     $hdrDoubt = ''; $taken = $false
     if ($hi -lt 0 -and $lHi -ge 0) { $hi = $lHi; $taken = $true }
@@ -205,9 +204,9 @@ try {
       # if any of them does (Codex #13 r6).
       $parts = @(foreach ($eRow in $others) { "row $($rowNum[$eRow]) could also be the header" })
       if ($taken) {
-        $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$(& $rowText $hi)'$(if ($parts.Count -gt 0) { '; ' + ($parts -join '; ') }). Confirm which row is the header before using a name.)"
+        $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$(& $rowText $hi)'$(if ($parts.Count -gt 0) { '; ' + ($parts -join '; ') }). Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)"
       } elseif ($parts.Count -gt 0) {
-        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but $($parts -join '; '). Confirm which row is the header before using a name.)"
+        $hdrDoubt = "(Header row? Row $($rowNum[$hi]) was taken as the header, but $($parts -join '; '). Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)"
       }
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
@@ -225,15 +224,15 @@ try {
     # The labels on the sheet row just above the header: its own cells, plus the text of any range merged DOWN
     # onto it from a row higher up (Excel keeps a merge's text in its top-left cell only), so a group or title
     # merged over two rows is not lost (Gemini finder on #13 bf468265).
-    # $labelRows: the sheet rows whose text is read as these labels (already shown on the Layout line).
-    $labels = @{}; $mEnd = @{}; $aboveRow = 0; $labelRows = @()
+    # $labelCells: each cell ("row,column") whose text was read as one of these labels (shown on the Layout line).
+    $labels = @{}; $mEnd = @{}; $aboveRow = 0; $labelCells = @{}
     if ($hi -ge 0) {
       $aboveRow = [int]$rowNum[$hi] - 1
-      if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $aboveRow) { foreach ($k in $rows[$hi - 1].Keys) { $labels[$k] = $rows[$hi - 1][$k] }; $labelRows += $aboveRow }
+      if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $aboveRow) { foreach ($k in $rows[$hi - 1].Keys) { $labels[$k] = $rows[$hi - 1][$k]; $labelCells["$aboveRow,$k"] = $true } }
       foreach ($m in $merges) {
         if ($m.R1 -le $aboveRow -and $m.R2 -ge $aboveRow) {
           $ti = $rowNum.IndexOf($m.R1)
-          if ($ti -ge 0 -and $rows[$ti].ContainsKey($m.C1)) { if (-not $labels.ContainsKey($m.C1)) { $labels[$m.C1] = $rows[$ti][$m.C1] }; $mEnd[$m.C1] = $m.C2; $labelRows += $m.R1 }
+          if ($ti -ge 0 -and $rows[$ti].ContainsKey($m.C1)) { if (-not $labels.ContainsKey($m.C1)) { $labels[$m.C1] = $rows[$ti][$m.C1]; $labelCells["$($m.R1),$($m.C1)"] = $true }; $mEnd[$m.C1] = $m.C2 }
         }
       }
     }
@@ -261,15 +260,23 @@ try {
       $hm = @($merges | Where-Object { $_.R1 -le [int]$rowNum[$hi] -and $_.R2 -ge [int]$rowNum[$hi] -and ($_.C2 -gt $_.C1 -or $_.R2 -gt $_.R1) } | ForEach-Object { $_.Ref })
       if ($hm.Count -gt 0) {
         $mNote = "Row $($rowNum[$hi]), taken as the header, has merged cells ($($hm -join ', ')), so it may be a group row over the real header or part of a header over two rows."
-        $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $mNote)" } else { "(Header row? $mNote Confirm which row is the header before using a name.)" }
+        $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $mNote)" } else { "(Header row? $mNote Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)" }
       }
-      # A one-cell text row anywhere else in the top 10 may be part of the header: a sub-header just below it, or a
-      # group row two or more rows above it, which the Layout line would not show (Gemini finder on #14 1e8fe375).
-      # Named by number only, as other possible header rows are; a row already read as a label is on the Layout line.
-      $sRows = @($single | Where-Object { $_ -ne $hi -and $labelRows -notcontains [int]$rowNum[$_] } | ForEach-Object { $rowNum[$_] })
+      # Every other row in the top 10 that may be part of the header and is not on the Layout line is named, by number
+      # only (Gemini finder on #14, 1e8fe375 and 6635976f; Codex r3): ABOVE the header, every row (nothing above it is
+      # read as data) unless each of its cells was read as a label; BELOW it, a one-cell row (a sub-header, a year)
+      # or a row with cells merged across columns (a group or sub-header row of years or dates). Rows already named
+      # as possible headers are not repeated.
+      $acrossRows = @{}; foreach ($m in $merges) { if ($m.C2 -gt $m.C1) { for ($r = $m.R1; $r -le $m.R2; $r++) { $acrossRows[$r] = $true } } }
+      $sRows = @(foreach ($i in $winRows) {
+        if ($i -eq $hi -or $others -contains $i) { continue }
+        $rn = [int]$rowNum[$i]
+        if ($i -lt $hi) { if (@($rows[$i].Keys | Where-Object { -not $labelCells.ContainsKey("$rn,$_") }).Count -gt 0) { $rn } }
+        elseif ($rows[$i].Count -eq 1 -or $acrossRows.ContainsKey($rn)) { $rn }
+      })
       if ($sRows.Count -gt 0) {
-        $sNote = "Row$(if ($sRows.Count -gt 1) { 's' }) $($sRows -join ', ') hold$(if ($sRows.Count -eq 1) { 's' }) one cell that was not read as part of the header but may be."
-        $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $sNote)" } else { "(Header row? $sNote Confirm which row is the header before using a name.)" }
+        $sNote = "Row$(if ($sRows.Count -gt 1) { 's' }) $($sRows -join ', ') $(if ($sRows.Count -gt 1) { 'were' } else { 'was' }) not read as part of the header but may be part of it or label its columns."
+        $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $sNote)" } else { "(Header row? $sNote Confirm which row is the header, and that no other row named here is part of it or labels a column, before using a name.)" }
       }
     }
     # A number is matched in the key column only, which must be exactly one column: the named one, or else
