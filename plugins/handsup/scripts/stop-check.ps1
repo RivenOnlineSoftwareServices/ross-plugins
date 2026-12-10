@@ -206,7 +206,10 @@ foreach ($line in [IO.File]::ReadLines($tp)) {
     # any line over 12 million characters (about 2.5 s here, about 5 s on a laptop twice as slow, so the hook still
     # ends near 13 s at worst), makes the transcript unreadable: one nudge, never Claude Code's 15 s kill.
     if ($line.Length -gt 12000000 -or ($hookClock.Elapsed.TotalSeconds + $line.Length * 0.00000025) -gt $walkLimit) { $unreadable = $true; break }
-    $o = $null; try { $o = if ($js) { $js.DeserializeObject($line) } else { $line | ConvertFrom-Json } } catch { $unreadable = $true; break }
+    # The parsed value is assigned inside each branch, never through a pipeline or an if-expression, which
+    # would unwrap a one-element array ("[{}]") into the object inside it (Codex PR #10 round 1, P2).
+    $o = $null
+    try { if ($js) { $o = $js.DeserializeObject($line) } else { $o = ConvertFrom-Json -InputObject $line -NoEnumerate } } catch { $unreadable = $true; break }
     # Every record is a JSON object. A line that parses to anything else (null, false, a number, a string) is
     # not a record: the transcript is not whole (Gemini PR #9 second pass).
     if ($null -eq $o -or -not ($o -is [Collections.IDictionary] -or $o -is [Management.Automation.PSCustomObject])) { $unreadable = $true; break }

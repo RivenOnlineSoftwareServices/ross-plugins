@@ -702,7 +702,8 @@ Check 'a half-written LAST line after LOGGED work: the fallback nudges (with the
 # too (only the fallback can block there).
 Check 'a blank line after LOGGED work: the fallback nudges' ((Run-Lines ($logged + '') 'blank1.jsonl') -match 'you changed files')
 # Gemini PR #9 second pass: whitespace only, or a line that parses to something other than an object, is not a record.
-foreach ($bad in @(@('a whitespace-only line', "  `t "), @('a "null" line', 'null'), @('a "false" line', 'false'), @('a number line', '0'), @('a string line', '"x"'))) {
+foreach ($bad in @(@('a whitespace-only line', "  `t "), @('a "null" line', 'null'), @('a "false" line', 'false'), @('a number line', '0'), @('a string line', '"x"'),
+        @('an array holding one empty object', '[{}]'), @('an array holding one record', '[{"type":"assistant","message":{"content":[]}}]'), @('an empty array', '[]'))) {
     Check "$($bad[0]) after LOGGED work: the fallback nudges" ((Run-Lines ($logged + $bad[1]) ("scal-" + $bad[0].Length + ".jsonl")) -match 'you changed files')
 }
 Check 'a blank line in the middle, before LOGGED work: the fallback nudges' ((Run-Lines (@($logged[0], '') + $logged[1..($logged.Count - 1)]) 'blank2.jsonl') -match 'you changed files')
