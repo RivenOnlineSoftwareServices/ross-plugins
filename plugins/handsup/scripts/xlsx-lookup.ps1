@@ -32,7 +32,7 @@
   Per sheet with matches: "Sheet: <name>", the header row, then each matching row as "Header: value" pairs.
 #>
 $Path = ''; $Find = ''; $KeyHeader = ''; $Max = 10
-$KeyNames = @('Erf', 'Unit', 'Unit no', 'Door', 'Door no', 'Section', 'Section no', 'Stand')
+$KeyNames = @('Erf', 'Erf no', 'Unit', 'Unit no', 'Door', 'Door no', 'Section', 'Section no', 'Stand', 'Stand no')
 $ErrorActionPreference = 'Stop'
 # The command line carries no inputs (text typed into a command can break out of
 # its quotes): with no parameters the inputs come from the request file Claude
@@ -164,7 +164,8 @@ try {
     $hi = -1; $best = 0
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
-      $allText = -not ($vals | Where-Object { ([string]$_).Trim() -match '^[0-9.,-]+$' })
+      # A cell holding a number, a lettered unit (305A) or an email is data, so its row is never the header (Gemini #11 r4).
+      $allText = -not ($vals | Where-Object { $s = ([string]$_).Trim(); $s -match '^[0-9.,-]+$' -or $s -match '^[0-9]+[A-Za-z]{1,2}$' -or $s -match '@' })
       if ($allText -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
@@ -199,7 +200,8 @@ try {
     if ($KeyHeader) {
       $keyCols = @($header.Keys | Where-Object { (& $keyLabel $_) -ieq $KeyHeader }); $keyName = $KeyHeader
     } else {
-      $auto = { param($kn) @($header.Keys | Where-Object { -not (& $grouped $_) -and (& $plain $_) -ieq $kn }) }
+      # A trailing full stop is ignored, so "Unit No." is "Unit no" (Gemini #11 r4).
+      $auto = { param($kn) @($header.Keys | Where-Object { -not (& $grouped $_) -and ((& $plain $_) -replace '\.$', '') -ieq $kn }) }
       $found = @($KeyNames | Where-Object { (& $auto $_).Count -gt 0 })
       if ($found.Count -gt 1 -and $isNumber) { throw "Sheet '$($sheet.GetAttribute('name'))' has more than one number column ($($found -join ', ')), so '$Find' could be any of them. Ask which is meant and search again with keyHeader." }
       if ($found.Count -ge 1) { $keyName = $found[0]; $keyCols = & $auto $keyName }
@@ -241,8 +243,9 @@ try {
         if ($keyed) { [void]$out.Add("(matched in column '$(& $keyLabel $keyCols[0])')") }
       }
       $pairs = foreach ($k in ($cells.Keys | Sort-Object)) {
-        $h = if ($header.ContainsKey($k)) { & $plain $k } else { "Column $k" }
-        if ($group.ContainsKey($k) -and $group[$k] -and -not $h.StartsWith($group[$k], [System.StringComparison]::OrdinalIgnoreCase)) { $h = "$($group[$k]) $h" }
+        # Row labels use the same names as keyHeader and the matched-column line, so a grouped column always
+        # shows its group ("Unit Unit: 305" next to an ungrouped "Unit: 12") (Gemini #11 r4).
+        $h = if ($header.ContainsKey($k)) { & $keyLabel $k } elseif (& $grouped $k) { "$($group[$k]) Column $k" } else { "Column $k" }
         "${h}: $($cells[$k])"
       }
       [void]$out.Add('- ' + ($pairs -join ' | '))
@@ -250,7 +253,7 @@ try {
     }
   }
   $out | ForEach-Object { Write-Output $_ }
-  if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown. Search for something more specific before relying on this list.)" }
+  if ($truncated) { Write-Output "(more than $Max rows match; only $Max are shown, and later rows and sheets were not read. Search for something more specific before relying on this list.)" }
   if ($skipped.Count -gt 0) { Write-Output "Not searched (no $(if ($KeyHeader) { "'$KeyHeader'" } else { 'key' }) column): $($skipped -join ', '). If one of these sheets lists owners, the match above may not be the only one." }
   foreach ($h in $hints) { Write-Output "Not the same name: $h" }
   if ($unreadable.Count -gt 0) { Write-Output "Could not read: $(($unreadable | ForEach-Object { "'$_'" }) -join ', '). These sheets were not searched, so the result above may be incomplete." }

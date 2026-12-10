@@ -502,6 +502,24 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $tit; find = '305' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: a one-cell title at the left edge is not a group, so 305 is found under Unit' ($script:lastExit -eq 0 -and $o -match 'Titled Bob')
+    # Gemini #11 r4: "Erf No" and "Door No." are key columns, so a sheet with Unit and Erf No refuses a bare number,
+    # and a sheet headed "Door No." is searched.
+    $erfu = Join-Path $docs 'Unit and Erf No.xlsx'
+    New-Book $erfu ((Row 1 @('Unit', 'Erf No', 'Owner')) + (Row 2 @('305', '12', 'Unit Alice')) + (Row 3 @('401', '305', 'Erf Bob')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $erfu; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: Unit plus "Erf No" refuses a bare number and shows no owner' ($script:lastExit -ne 0 -and $o -match 'more than one number column' -and $o -notmatch 'Unit Alice' -and $o -notmatch 'Erf Bob')
+    $dot = Join-Path $docs 'Door No dot.xlsx'
+    New-Book $dot ((Row 1 @('Door No.', 'Owner')) + (Row 2 @('305', 'Dotted Owner')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $dot; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a column headed "Door No." is the key column' ($script:lastExit -eq 0 -and $o -match 'Dotted Owner')
+    # Gemini #11 r4: a first data row wider than the header, holding a lettered unit and an email, is not the header.
+    $wide = Join-Path $docs 'Wide data row.xlsx'
+    New-Book $wide ((Row 1 @('Door no', 'Owner', 'Email')) + (Row 2 @('305A', 'Alpha Owner', 'a@x.test', 'Paid')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $wide; find = '305A' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.4: a data row of a lettered unit and an email is never taken as the header' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -match "matched in column 'Door no'")
     # Gemini #11 r2: keyHeader "Unit" names only an ungrouped Unit column, never "Postal Address Unit".
     Write-Req @{ script = 'xlsx-lookup'; path = $grp; find = '305'; keyHeader = 'Unit' }
     $o = Run-Command $lookup 'powershell'
@@ -520,6 +538,7 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $rep; find = '305'; keyHeader = 'Unit Unit' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: keyHeader "Unit Unit" picks the grouped one and names it' ($script:lastExit -eq 0 -and $o -match 'Grouped Unit Owner' -and $o -notmatch 'Plain Unit Owner' -and $o -match "\(matched in column 'Unit Unit'\)")
+    Check 'xlsx-lookup 0.3.4: the printed row labels the grouped column "Unit Unit", as the matched-column line does' ($o -match 'Unit Unit: 305')
     # Codex #11 r9: an older saved name for a grouped column ("Unit no" under group "Unit") is not used silently,
     # but the output names the grouped column it may mean.
     $old = Join-Path $docs 'Older grouped name.xlsx'
