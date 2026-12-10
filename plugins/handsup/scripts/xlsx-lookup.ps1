@@ -153,9 +153,14 @@ try {
     # header and group rows are chosen by the same physical-row rule as xlsx-update.ps1.
     $rows = New-Object System.Collections.ArrayList
     $rowNum = New-Object System.Collections.ArrayList
+    # A row or cell with no usable r attribute is the next one in order: r is optional in the file format
+    # (Gemini finder on #14 1e8fe375).
+    $curRow = 0
     foreach ($row in $sd.SelectNodes('/s:worksheet/s:sheetData/s:row', $sns)) {
-      $cells = @{}
+      $cells = @{}; $curCol = 0; $rn = 0
+      if ([int]::TryParse([string]$row.GetAttribute('r'), [ref]$rn) -and $rn -gt 0) { $curRow = $rn } else { $curRow++ }
       foreach ($c in $row.SelectNodes('s:c', $sns)) {
+        $cn = Get-ColNumber $c.GetAttribute('r'); if ($cn -gt 0) { $curCol = $cn } else { $curCol++ }
         $v = $c.SelectSingleNode('s:v', $sns)
         $type = $c.GetAttribute('t')
         $si = 0
@@ -163,9 +168,9 @@ try {
                 elseif ($type -eq 'inlineStr') { (($c.SelectNodes('.//s:t', $sns) | ForEach-Object { $_.InnerText }) -join '') }
                 elseif ($null -ne $v) { $v.InnerText } else { '' }
         # A cell holding only spaces is empty, as a cleared cell is (Gemini final pass on #13).
-        if (([string]$text).Trim() -ne '') { $cells[(Get-ColNumber $c.GetAttribute('r'))] = $text }
+        if (([string]$text).Trim() -ne '') { $cells[$curCol] = $text }
       }
-      if ($cells.Count -gt 0) { [void]$rows.Add($cells); [void]$rowNum.Add([int]$row.GetAttribute('r')) }
+      if ($cells.Count -gt 0) { [void]$rows.Add($cells); [void]$rowNum.Add($curRow) }
     }
     if ($rows.Count -eq 0) { continue }
     # The header is the widest all-text row among the first 10 sheet rows from the first used row
@@ -174,7 +179,7 @@ try {
     # Codex #12 r1). No rule can always tell a header from a row of text, so the choice is checked: if a row above
     # the chosen header could also be the header (2+ cells, no plain number), or no row clearly is one, the result
     # says so and Claude asks which row is the header (Codex #12 r2).
-    $hi = -1; $best = 0; $loose = @(); $lBest = 0; $lHi = -1
+    $hi = -1; $best = 0; $loose = @(); $lBest = 0; $lHi = -1; $single = @()
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
       $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^(?=.*[0-9])[0-9.,-]+$' -or $cell -match '^[A-Za-z]{0,3}[0-9]+[A-Za-z]{0,3}$' -or $cell -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' })
@@ -182,6 +187,7 @@ try {
       if ($allText -and $vals.Count -ge 2 -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
       $noNumber = -not ($vals | Where-Object { ([string]$_).Trim() -match '^(?=.*[0-9])[0-9.,-]+$' })
       if ($noNumber -and $vals.Count -ge 2) { $loose += $i; if ($vals.Count -gt $lBest) { $lBest = $vals.Count; $lHi = $i } }
+      if ($noNumber -and $vals.Count -eq 1) { $single += $i }
     }
     $hdrDoubt = ''; $taken = $false
     if ($hi -lt 0 -and $lHi -ge 0) { $hi = $lHi; $taken = $true }
@@ -218,14 +224,15 @@ try {
     # The labels on the sheet row just above the header: its own cells, plus the text of any range merged DOWN
     # onto it from a row higher up (Excel keeps a merge's text in its top-left cell only), so a group or title
     # merged over two rows is not lost (Gemini finder on #13 bf468265).
-    $labels = @{}; $mEnd = @{}; $aboveRow = 0
+    # $labelRows: the sheet rows whose text is read as these labels (already shown on the Layout line).
+    $labels = @{}; $mEnd = @{}; $aboveRow = 0; $labelRows = @()
     if ($hi -ge 0) {
       $aboveRow = [int]$rowNum[$hi] - 1
-      if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $aboveRow) { foreach ($k in $rows[$hi - 1].Keys) { $labels[$k] = $rows[$hi - 1][$k] } }
+      if ($hi -ge 1 -and $rowNum[$hi - 1] -eq $aboveRow) { foreach ($k in $rows[$hi - 1].Keys) { $labels[$k] = $rows[$hi - 1][$k] }; $labelRows += $aboveRow }
       foreach ($m in $merges) {
         if ($m.R1 -le $aboveRow -and $m.R2 -ge $aboveRow) {
           $ti = $rowNum.IndexOf($m.R1)
-          if ($ti -ge 0 -and $rows[$ti].ContainsKey($m.C1)) { if (-not $labels.ContainsKey($m.C1)) { $labels[$m.C1] = $rows[$ti][$m.C1] }; $mEnd[$m.C1] = $m.C2 }
+          if ($ti -ge 0 -and $rows[$ti].ContainsKey($m.C1)) { if (-not $labels.ContainsKey($m.C1)) { $labels[$m.C1] = $rows[$ti][$m.C1] }; $mEnd[$m.C1] = $m.C2; $labelRows += $m.R1 }
         }
       }
     }
@@ -254,6 +261,14 @@ try {
       if ($hm.Count -gt 0) {
         $mNote = "Row $($rowNum[$hi]), taken as the header, has merged cells ($($hm -join ', ')), so it may be a group row over the real header or part of a header over two rows."
         $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $mNote)" } else { "(Header row? $mNote Confirm which row is the header before using a name.)" }
+      }
+      # A one-cell text row anywhere else in the top 10 may be part of the header: a sub-header just below it, or a
+      # group row two or more rows above it, which the Layout line would not show (Gemini finder on #14 1e8fe375).
+      # Named by number only, as other possible header rows are; a row already read as a label is on the Layout line.
+      $sRows = @($single | Where-Object { $_ -ne $hi -and $labelRows -notcontains [int]$rowNum[$_] } | ForEach-Object { $rowNum[$_] })
+      if ($sRows.Count -gt 0) {
+        $sNote = "Row$(if ($sRows.Count -gt 1) { 's' }) $($sRows -join ', ') hold$(if ($sRows.Count -eq 1) { 's' }) one cell of text that was not read as part of the header but may be."
+        $hdrDoubt = if ($hdrDoubt) { $hdrDoubt.Substring(0, $hdrDoubt.Length - 1) + " $sNote)" } else { "(Header row? $sNote Confirm which row is the header before using a name.)" }
       }
     }
     # A number is matched in the key column only, which must be exactly one column: the named one, or else
