@@ -419,17 +419,24 @@ if ($lm.Success) {
 
     # 0.3.3: a sectional scheme numbers units or doors, not erven. With no keyHeader, a sheet's key column is the
     # first of Erf, Unit, Unit no, Door, Door no, Section, Section no, Stand that it has.
-    function New-Book([string]$file, [string]$rowsXml) {
-        $sx = '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + $rowsXml + '</sheetData></worksheet>'
-        New-Zip $file ([ordered]@{
+    function New-Book([string]$file, [string[]]$sheetRows) {
+        # One sheet per string of row XML, named Sheet1, Sheet2 ...
+        $parts = [ordered]@{
             '[Content_Types].xml' = '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>'
-            '_rels/.rels' = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>'
-            'xl/workbook.xml' = '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Units" sheetId="1" r:id="rId1"/></sheets></workbook>'
-            'xl/_rels/workbook.xml.rels' = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>'
-            'xl/worksheets/sheet1.xml' = $sx })
+            '_rels/.rels' = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>' }
+        $sh = ''; $rl = ''
+        for ($i = 1; $i -le $sheetRows.Count; $i++) {
+            $sh += "<sheet name=`"Sheet$i`" sheetId=`"$i`" r:id=`"rId$i`"/>"
+            $rl += "<Relationship Id=`"rId$i`" Type=`"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet`" Target=`"worksheets/sheet$i.xml`"/>"
+            $parts["xl/worksheets/sheet$i.xml"] = '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + $sheetRows[$i - 1] + '</sheetData></worksheet>'
+        }
+        $parts['xl/workbook.xml'] = '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>' + $sh + '</sheets></workbook>'
+        $parts['xl/_rels/workbook.xml.rels'] = '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">' + $rl + '</Relationships>'
+        New-Zip $file $parts
     }
     function Cell([string]$ref, [string]$v) { if ($v -match '^[0-9]+$') { "<c r=`"$ref`"><v>$v</v></c>" } else { "<c r=`"$ref`" t=`"inlineStr`"><is><t>$v</t></is></c>" } }
-    function Row([int]$n, [string[]]$vals) { $cols = 'ABCDEFGH'; '<row r="' + $n + '">' + (($vals | ForEach-Object -Begin { $i = 0 } -Process { Cell ($cols[$i++] + $n) $_ }) -join '') + '</row>' }
+    # Cell references as text ("A1"): a [char] plus an [int] does not add in PowerShell (Gemini on #11).
+    function Row([int]$n, [string[]]$vals) { $cols = @('A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'); $i = 0; '<row r="' + $n + '">' + (($vals | ForEach-Object { Cell ("$($cols[$i++])$n") $_ }) -join '') + '</row>' }
     $units = Join-Path $docs 'Unit Owners.xlsx'
     New-Book $units ((Row 1 @('Door no', 'Floor', 'Owner')) + (Row 2 @('305', '3', 'Ordiforce Ltd')) + (Row 3 @('3050', '30', 'Tenfold Trust')) + (Row 4 @('30', '0', 'Thirty Holdings')))
     Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '305' }
@@ -444,14 +451,64 @@ if ($lm.Success) {
     Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '30'; keyHeader = 'Floor' }
     $o = Run-Command $lookup 'powershell'
     Check 'xlsx-lookup 0.3.3: a named keyHeader is the only column searched' ($script:lastExit -eq 0 -and $o -match 'Tenfold' -and $o -notmatch 'Thirty' -and $o -notmatch 'Ordiforce')
-    Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '305'; keyHeader = ("Door" + [string][char]1) }
+    # A control character anywhere in keyHeader is refused, at either end too (checked before trimming).
+    foreach ($bad in @(("Door" + [string][char]1), ("Door no" + [string][char]10), ([string][char]9 + "Door no"))) {
+        Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '305'; keyHeader = $bad }
+        $o = Run-Command $lookup 'powershell'
+        Check "xlsx-lookup 0.3.3 rejects keyHeader with a control character ($([int][char]($bad -replace '[^\x00-\x1F]', '')), exit 2)" ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: keyHeader must be' -and $o -notmatch 'Ordiforce')
+    }
+    foreach ($bad in @(('x' * 51), ((' ' * 51) + 'Door'), ('Door' + [string][char]0x7F), ('Door' + [string][char]0x85), '   ')) {
+        Write-Req @{ script = 'xlsx-lookup'; path = $units; find = '305'; keyHeader = $bad }
+        $o = Run-Command $lookup 'powershell'
+        Check "xlsx-lookup 0.3.3 rejects keyHeader of length $($bad.Length) (too long, DEL/C1 control or blank; exit 2)" ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: keyHeader must' -and $o -notmatch 'Ordiforce')
+    }
+    foreach ($badJson in @('0', 'false', 'true', '["Door no"]', '{"a": 1}')) {
+        Write-Req ('{"script": "xlsx-lookup", "path": ' + (ConvertTo-Json $units -Compress) + ', "find": "305", "keyHeader": ' + $badJson + '}')
+        $o = Run-Command $lookup 'powershell'
+        Check "xlsx-lookup 0.3.3 rejects a keyHeader that is not text ($badJson, exit 2)" ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: keyHeader must be text' -and $o -notmatch 'Ordiforce')
+    }
+    # With keyHeader, a unit such as 305A is an exact match in that column only (not a part of another cell).
+    $alnum = Join-Path $docs 'Lettered units.xlsx'
+    New-Book $alnum ((Row 1 @('Door no', 'Owner', 'Email')) + (Row 2 @('305A', 'Alpha Owner', 'a@x.test')) + (Row 3 @('305AB', 'Beta Owner', '305a@x.test')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $alnum; find = '305A'; keyHeader = 'Door no' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.3 rejects a control character in keyHeader (exit 2)' ($script:lastExit -eq 2 -and $o -match 'REQUEST ERROR: keyHeader must be')
+    Check 'xlsx-lookup 0.3.3: keyHeader with 305A matches that door exactly (not 305AB, not an e-mail)' ($script:lastExit -eq 0 -and $o -match 'Alpha Owner' -and $o -notmatch 'Beta Owner')
+    # A column under a group label is never picked by itself, but keyHeader may name it in either form.
+    $grp = Join-Path $docs 'Grouped.xlsx'
+    # The header row is the widest text row, so it has a third column; the group row above it labels A and B (B runs on into C).
+    New-Book $grp ((Row 1 @('Owner', 'Postal Address')) + (Row 2 @('Name', 'Unit', 'Code')) + (Row 3 @('Right Grouped', '9', '7700')) + (Row 4 @('Wrong Grouped', '305', '8001')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $grp; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: a grouped "Postal Address Unit" column is not used as the key by itself' ($script:lastExit -eq 0 -and $o -match "No row has number '305'" -and $o -notmatch 'Wrong Grouped')
+    Write-Req @{ script = 'xlsx-lookup'; path = $grp; find = '9'; keyHeader = 'Postal Address Unit' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: keyHeader may name a grouped column by its full name' ($script:lastExit -eq 0 -and $o -match 'Right Grouped' -and $o -notmatch 'Wrong Grouped')
+    # Every recognised header works on its own (none of these is "Erf", so the old script found nothing).
+    foreach ($kh in @('Unit', 'Unit no', 'Door', 'Section', 'Section no', 'Stand')) {
+        $one = Join-Path $docs "Key $kh.xlsx"
+        New-Book $one ((Row 1 @($kh, 'Floor', 'Owner')) + (Row 2 @('41', '41', 'Right Owner')) + (Row 3 @('42', '41', 'Wrong Owner')))
+        Write-Req @{ script = 'xlsx-lookup'; path = $one; find = '41' }
+        $o = Run-Command $lookup 'powershell'
+        Check "xlsx-lookup 0.3.3: number 41 is found under '$kh' only (not the Floor column)" ($script:lastExit -eq 0 -and $o -match 'Right Owner' -and $o -notmatch 'Wrong Owner')
+    }
+    # A sheet with two number columns cannot tell which was meant: refuse and name them, unless keyHeader picks one.
     $both = Join-Path $docs 'Erf and Unit.xlsx'
-    New-Book $both ((Row 1 @('Erf', 'Unit', 'Owner')) + (Row 2 @('7', '8', 'Erf Seven')) + (Row 3 @('8', '9', 'Erf Eight')))
+    New-Book $both ((Row 1 @('Unit', 'Erf', 'Owner')) + (Row 2 @('8', '7', 'Erf Seven')) + (Row 3 @('9', '8', 'Erf Eight')))
     Write-Req @{ script = 'xlsx-lookup'; path = $both; find = '8' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.3: with both Erf and Unit columns, a number is an erf (Erf comes first)' ($script:lastExit -eq 0 -and $o -match 'Erf Eight' -and $o -notmatch 'Erf Seven')
+    Check 'xlsx-lookup 0.3.3: with both Erf and Unit columns, a number search refuses (nonzero) and names both, showing no owner' ($script:lastExit -ne 0 -and $o -match 'more than one number column' -and $o -match 'Erf, Unit' -and $o -notmatch 'Erf Seven' -and $o -notmatch 'Erf Eight')
+    Write-Req @{ script = 'xlsx-lookup'; path = $both; find = '8'; keyHeader = 'Unit' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: keyHeader Unit picks unit 8 (Erf Seven), not erf 8' ($script:lastExit -eq 0 -and $o -match 'Erf Seven' -and $o -notmatch 'Erf Eight')
+    Write-Req @{ script = 'xlsx-lookup'; path = $both; find = 'Erf Eight' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: a name search on that sheet still works' ($script:lastExit -eq 0 -and $o -match 'Erf Eight')
+    # An ambiguous LATER sheet refuses the whole search: the earlier sheet's matching row is never printed.
+    $later = Join-Path $docs 'Later sheet ambiguous.xlsx'
+    New-Book $later @(((Row 1 @('Door no', 'Owner')) + (Row 2 @('305', 'First Sheet Owner'))), ((Row 1 @('Unit', 'Door', 'Owner')) + (Row 2 @('1', '2', 'Second Sheet Owner'))))
+    Write-Req @{ script = 'xlsx-lookup'; path = $later; find = '305' }
+    $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.3: an ambiguous later sheet refuses the search and prints no row from an earlier sheet' ($script:lastExit -ne 0 -and $o -match 'more than one number column' -and $o -notmatch 'First Sheet Owner')
     $dup = Join-Path $docs 'Two Unit columns.xlsx'
     New-Book $dup ((Row 1 @('Unit', 'Unit', 'Owner')) + (Row 2 @('5', '6', 'Fivesix Ltd')))
     Write-Req @{ script = 'xlsx-lookup'; path = $dup; find = '5' }
