@@ -511,13 +511,13 @@ if ($lm.Success) {
     New-Book $eqw ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('Erf', 'Name', '2FA')) + (Row 3 @('305', 'Eq Alice', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $eqw; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: a later row as wide as the header could also be the header and is flagged' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header: 'Erf \| Name \| 2FA'")
+    Check 'xlsx-lookup 0.3.5: a later row as wide as the header could also be the header and is flagged' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header")
     # Codex #13 r1: every other row that could be the header is named, not only the first.
     $two = Join-Path $docs 'Two candidates.xlsx'
     New-Book $two ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('Erf', 'Name', '2FA')) + (Row 3 @('Door', 'Person', 'Q1')) + (Row 4 @('305', 'Two Alice', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $two; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: two later rows that could be the header are both named' ($o -match "row 2 could also be the header: 'Erf \| Name \| 2FA'; row 3 could also be the header: 'Door \| Person \| Q1'")
+    Check 'xlsx-lookup 0.3.5: two later rows that could be the header are both named' ($o -match "row 2 could also be the header; row 3 could also be the header")
     # Codex #13 r2: the Layout line fingerprints the top rows, so a change to ANY of them (a later candidate after
     # a placeholder or a year row, say) gives another line; a placeholder "-" row does not end the candidates.
     $layOf = { param($o) ([regex]::Match($o, "Layout 'Sheet1': [^\r\n]*")).Value }
@@ -526,7 +526,7 @@ if ($lm.Success) {
     New-Book $fpB ((Row 1 @('Unit', 'Owner', 'Security')) + (Row 2 @('-', '-', '-')) + (Row 3 @('Erf', 'Name', 'Remarks')) + (Row 4 @('305', 'Fp Alice', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $fpA; find = '305' }; $oA = Run-Command $lookup 'powershell'; $lA = & $layOf $oA
     Write-Req @{ script = 'xlsx-lookup'; path = $fpB; find = '305' }; $lB = & $layOf (Run-Command $lookup 'powershell')
-    Check 'xlsx-lookup 0.3.5: a change to a later candidate row changes the Layout fingerprint, and a "-" row does not hide it' ($lA -match 'fingerprint [0-9a-f]{12}' -and $lB -match 'fingerprint [0-9a-f]{12}' -and $lA -ne $lB -and $oA -match "row 3 could also be the header: 'Erf \| Name \| Notes'")
+    Check 'xlsx-lookup 0.3.5: a change to a later candidate row changes the Layout fingerprint, and a "-" row does not hide it' ($lA -match 'fingerprint [0-9a-f]{12}' -and $lB -match 'fingerprint [0-9a-f]{12}' -and $lA -ne $lB -and $oA -match "row 3 could also be the header")
     # Codex #13 r3: the fingerprint hashes raw values (a doubled space changes it), and a sheet with no header
     # row carries one too.
     $fpC = Join-Path $docs 'Fingerprint C.xlsx'
@@ -543,15 +543,15 @@ if ($lm.Success) {
     $g2 = Join-Path $docs 'Year row.xlsx'
     New-Book $g2 ((Row 1 @('Erf', 'Oakwood', 'Active')) + (Row 2 @('2026')) + (Row 3 @('Unit', 'Owner', 'Notes')) + (Row 4 @('305', 'Yr Alice', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $g2; find = 'Yr Alice' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: a one-cell year row does not hide a later candidate header' ($o -match "row 3 could also be the header: 'Unit \| Owner \| Notes'")
+    Check 'xlsx-lookup 0.3.5: a one-cell year row does not hide a later candidate header' ($o -match "row 3 could also be the header")
     $g3 = Join-Path $docs 'Narrow header.xlsx'
     New-Book $g3 ((Row 1 @('Section', 'Oakwood', 'Owners', 'Register')) + (Row 2 @('Unit', 'Owner', 'Email')) + (Row 3 @('305', 'Nw Alice', 'nw@x.test')))
     Write-Req @{ script = 'xlsx-lookup'; path = $g3; find = 'Nw Alice' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: a narrower row below the one taken is still named as a possible header' ($o -match "row 2 could also be the header: 'Unit \| Owner \| Email'")
+    Check 'xlsx-lookup 0.3.5: a narrower row below the one taken is still named as a possible header' ($o -match "row 2 could also be the header")
     $g4 = Join-Path $docs 'No clear header.xlsx'
     New-Book $g4 ((Row 1 @('Unit', 'Owner', '2FA')) + (Row 2 @('Erf', 'Name', 'Q1')) + (Row 3 @('305', 'Nc Alice', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $g4; find = 'Nc Alice' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: with no clear header, the other candidate rows are named too' ($o -match 'No row is clearly the header; row 1 was taken' -and $o -match "row 2 could also be the header: 'Erf \| Name \| Q1'")
+    Check 'xlsx-lookup 0.3.5: with no clear header, the other candidate rows are named too' ($o -match 'No row is clearly the header; row 1 was taken' -and $o -match "row 2 could also be the header")
     $g5 = Join-Path $docs 'Space cell.xlsx'
     New-Book $g5 ((Row 1 @('Owners Register', ' ')) + (Row 2 @('Unit', 'Owner')) + (Row 3 @('305', 'Sp Alice')))
     Write-Req @{ script = 'xlsx-lookup'; path = $g5; find = 'Sp Alice' }; $o = Run-Command $lookup 'powershell'
@@ -571,7 +571,11 @@ if ($lm.Success) {
     $gB = Join-Path $docs 'Email header.xlsx'
     New-Book $gB ((Row 1 @('Owners', 'Register', 'Active')) + (Row 2 @('Unit', 'Owner', 'contact@example.com')) + (Row 3 @('305', 'Em Alice', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $gB; find = 'Em Alice' }; $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.5: a possible header holding an email is still named' ($o -match "row 2 could also be the header: 'Unit \| Owner \| contact@example.com'")
+    Check 'xlsx-lookup 0.3.5: a possible header holding an email is still named' ($o -match "row 2 could also be the header")
+    $gC = Join-Path $docs 'Email row first.xlsx'
+    New-Book $gC ((Row 1 @('Owners', 'Register', 'Active')) + (Row 2 @('Office', 'office@x.test')) + (Row 3 @('Unit', 'Owner', 'Notes')) + (Row 4 @('305', 'Ef Alice', 'Y')))
+    Write-Req @{ script = 'xlsx-lookup'; path = $gC; find = 'Ef Alice' }; $o = Run-Command $lookup 'powershell'
+    Check 'xlsx-lookup 0.3.5: a header after an email row is still named (Codex #13 r6)' ($o -match "row 3 could also be the header")
     # Gemini #12 final P3: a wrapped header cell keeps the Layout line on one line.
     $wrp = Join-Path $docs 'Wrapped layout.xlsx'
     New-Book $wrp ((Row 1 @("Door`nno", 'Owner')) + (Row 2 @('305', 'Wrapped Owner')))
@@ -673,7 +677,7 @@ if ($lm.Success) {
     New-Book $gch ((('<row r="1">' + (Cell 'A1' 'Unit') + (Cell 'C1' 'Owner') + '</row>')) + (Row 2 @('Erf', 'Unit', 'Name', '2FA')) + (Row 3 @('305', '12', 'Erf Alice', 'Y')) + (Row 4 @('12', '305', 'Unit Bob', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $gch; find = '305' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: a wider possible header below the chosen one is flagged, and the Layout shows the row taken' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header: 'Erf \| Unit \| Name \| 2FA'" -and $o -match "Layout 'Sheet1': header row 1: A='Unit' C='Owner'")
+    Check 'xlsx-lookup 0.3.4: a wider possible header below the chosen one is flagged, and the Layout shows the row taken' ($o -match "Check sheet 'Sheet1': \(Header row\? Row 1 was taken as the header, but row 2 could also be the header" -and $o -match "Layout 'Sheet1': header row 1: A='Unit' C='Owner'")
     # Gemini #12 final P2: an unmerged label above the header is flagged on a surname search too.
     Write-Req @{ script = 'xlsx-lookup'; path = $unm; find = 'Loose' }
     $o = Run-Command $lookup 'powershell'
@@ -690,7 +694,7 @@ if ($lm.Success) {
     New-Book $tfa ((Row 1 @('Unit', 'Owner', '2FA')) + (Row 2 @('Ann', 'Smith', 'Yes', 'No')) + (Row 3 @('305', 'Carl Owner', 'Y')))
     Write-Req @{ script = 'xlsx-lookup'; path = $tfa; find = 'Carl' }
     $o = Run-Command $lookup 'powershell'
-    Check 'xlsx-lookup 0.3.4: when a row above the chosen header could be the header, the result says Header row? and names it' ($script:lastExit -eq 0 -and $o -match 'Carl Owner' -and $o -match "Header row\? Row 2 was taken as the header, but row 1 could also be the header: 'Unit \| Owner \| 2FA'")
+    Check 'xlsx-lookup 0.3.4: when a row above the chosen header could be the header, the result says Header row? and names it' ($script:lastExit -eq 0 -and $o -match 'Carl Owner' -and $o -match "Header row\? Row 2 was taken as the header, but row 1 could also be the header")
     $tit = Join-Path $docs 'Titled.xlsx'
     New-Book $tit ((Row 1 @('Owners list')) + (Row 2 @('Owner', 'Email', 'Unit')) + (Row 3 @('Titled Bob', 'b@x.test', '305')))
     Write-Req @{ script = 'xlsx-lookup'; path = $tit; find = '305' }

@@ -188,22 +188,14 @@ try {
     if ($hi -lt 0) {
       $hdrDoubt = "(Header row? No header row was found; the rows were read without column names. Confirm the layout before using a name.)"
     } else {
-      # EVERY other row in the first 10 that could be the header (2+ cells, no plain number) is named: any row above
-      # the one taken, and any row below it before the data starts, whatever its width (Gemini and Codex on #12,
-      # Codex #13 r1, Gemini final pass on #13). The data starts at the first row below with 2+ cells and one that
-      # looks like data: a number, an email, or a phone number or date (4+ digits; a code such as 2FA may be a header), so a
-      # one-cell year or a blank-looking row does not end the list. With no clear header every other row is named.
-      $dataAt = $rows.Count
-      if (-not $taken) {
-        for ($j = $hi + 1; $j -lt $rows.Count; $j++) {
-          $jv = @($rows[$j].Values)
-          if ($jv.Count -ge 2 -and @($jv | Where-Object { $cv = ([string]$_).Trim(); $cv -match '^(?=.*[0-9])[0-9.,-]+$' -or $cv -match '^[^@\s]+@[^@\s]+\.[^@\s]+$' -or ($cv -match '^[+()0-9\s./-]+$' -and ($cv -replace '[^0-9]', '').Length -ge 4) }).Count -gt 0) { $dataAt = $j; break }
-        }
-      }
-      # The row where the data starts is named too if it could be a header itself (no plain number: say
-      # Unit | Owner | contact@example.com), so an email or date cannot hide a header (Codex #13 r5).
-      $others = @($loose | Where-Object { $_ -ne $hi -and ($_ -lt $hi -or $_ -le $dataAt) })
-      $parts = @(foreach ($eRow in $others) { "row $($rowNum[$eRow]) could also be the header: '$(& $rowText $eRow)'" })
+      # EVERY other row in the first 10 that could be the header (2+ cells, no plain number) is named, above or
+      # below the one taken, wherever the data seems to start: no rule tells a header from a row of text, so none is
+      # guessed (Gemini and Codex on #12; Codex #13 r1, r5, r6; Gemini final pass on #13). It may over-ask; the
+      # person confirms once per fingerprint.
+      $others = @($loose | Where-Object { $_ -ne $hi })
+      # Named by number only, never quoted: a resident's row may be among them, and the fingerprint already changes
+      # if any of them does (Codex #13 r6).
+      $parts = @(foreach ($eRow in $others) { "row $($rowNum[$eRow]) could also be the header" })
       if ($taken) {
         $hdrDoubt = "(Header row? No row is clearly the header; row $($rowNum[$hi]) was taken: '$(& $rowText $hi)'$(if ($parts.Count -gt 0) { '; ' + ($parts -join '; ') }). Confirm which row is the header before using a name.)"
       } elseif ($parts.Count -gt 0) {
@@ -266,7 +258,6 @@ try {
     # covers a layout the person has not seen (Codex #13 r2, r3). It hashes the RAW values, whitespace and all,
     # each as row, column number and length-prefixed value, so no two different windows serialise alike; the
     # spacing is collapsed only for display.
-    $fpText = ''
     if ($rows.Count -gt 0) {
       $win = New-Object System.Text.StringBuilder
       for ($w = 0; $w -lt $rows.Count -and $rowNum[$w] -lt $rowNum[0] + 10; $w++) {
@@ -281,11 +272,16 @@ try {
         if ($s1 -eq '' -or $s2 -eq '') { continue }
         if ([math]::Min([int]$s1, [int]$s2) -le $wBot -and [math]::Max([int]$s1, [int]$s2) -ge $wTop) { [void]$win.Append("m$($ref.ToUpper());") }
       }
-      $sha = [System.Security.Cryptography.SHA256]::Create()
-      try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win.ToString())) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
-      $fpText = "; top rows $($rowNum[0])-$([int]$rowNum[0] + 9) fingerprint $fp"
     }
-    if ($hi -lt 0) { [void]$layouts.Add("'$label': no header row found" + $fpText) }
+    # The fingerprint also hashes the line as shown and the sheet's Check lines, so a new script version that
+    # reads the same rows differently gives a new fingerprint and the person confirms again (Codex #13 r6).
+    $fpFor = { param($body)
+      if ($rows.Count -eq 0) { return '' }
+      $sha = [System.Security.Cryptography.SHA256]::Create()
+      try { $fp = (($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($win.ToString() + "`n" + $body + "`n" + $hdrDoubt + "`n" + $oneLabel)) | Select-Object -First 6 | ForEach-Object { $_.ToString('x2') }) -join '') } finally { $sha.Dispose() }
+      "; top rows $($rowNum[0])-$([int]$rowNum[0] + 9) fingerprint $fp"
+    }
+    if ($hi -lt 0) { $nh = "'$label': no header row found"; [void]$layouts.Add($nh + (& $fpFor $nh)) }
     else {
       $lay = "'$label': header row $($rowNum[$hi]): $(& $cellsOf $hi)"
       if ($above -and $rows[$hi - 1].Count -ge 2) { $lay += "; group row $($rowNum[$hi - 1]): $(& $cellsOf ($hi - 1))" }
@@ -303,7 +299,7 @@ try {
         if ([math]::Min($r1, $r2) -le $bot -and [math]::Max($r1, $r2) -ge $top) { $ref.ToUpper() }
       })
       $lay += "; merged cells: $(if ($mrefs.Count -gt 0) { $mrefs -join ', ' } else { 'none' })"
-      [void]$layouts.Add($lay + $fpText)
+      [void]$layouts.Add($lay + (& $fpFor $lay))
     }
     if ($keyCols.Count -gt 1 -and $keyed) { throw "Sheet '$($sheet.GetAttribute('name'))' has $($keyCols.Count) columns headed '$keyName', so its rows cannot be told apart. Fix the headers first." }
     if ($keyed -and $keyCols.Count -eq 0) {
