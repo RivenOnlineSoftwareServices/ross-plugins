@@ -165,7 +165,7 @@ try {
     for ($i = 0; $i -lt $rows.Count -and $rowNum[$i] -lt $rowNum[0] + 10; $i++) {
       $vals = @($rows[$i].Values)
       # A cell holding a number, a lettered unit (305A) or an email is data, so its row is never the header (Gemini #11 r4).
-      $allText = -not ($vals | Where-Object { $s = ([string]$_).Trim(); $s -match '^[0-9.,-]+$' -or $s -match '^[0-9]+[A-Za-z]{1,2}$' -or $s -match '@' })
+      $allText = -not ($vals | Where-Object { $cell = ([string]$_).Trim(); $cell -match '^[0-9.,-]+$' -or $cell -match '^[0-9]+[A-Za-z]{1,2}$' -or $cell -match '@' })
       if ($allText -and $vals.Count -gt $best) { $best = $vals.Count; $hi = $i }
     }
     $header = if ($hi -ge 0) { $rows[$hi] } else { @{} }
