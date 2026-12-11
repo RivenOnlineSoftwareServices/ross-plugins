@@ -11,18 +11,20 @@
 #      is named "ross" and lists handsup). Any other "ross" source, or a malformed entry, is left alone: exit 2.
 #   2. env.FORCE_AUTOUPDATE_PLUGINS becomes "1". The Claude desktop app runs Claude Code with its own updater off
 #      (DISABLE_AUTOUPDATER=1), and then plugins update on start only with this variable set (measured the same day).
-# Every other key and value in settings.json is kept.
+# Every other byte of settings.json is kept exactly.
 #
 # Refusals change nothing and say why:
 #   exit 2 "GIT MISSING"   - Git for Windows is not installed; Claude Code needs it to fetch a GitHub marketplace.
 #   exit 2 "OTHER SOURCE"  - the "ross" marketplace points somewhere this script does not recognise.
 #   exit 1 "CANNOT READ"   - settings.json exists but is empty, not valid JSON, not an object, or has an
 #                            extraKnownMarketplaces/env that is not an object (or cannot be read).
-#   exit 1 "WRITE FAILED"  - the rewrite would change other settings, the backup could not be made, or the
-#                            write/read-back failed and this run's own backup was put back (and checked).
-#   exit 1 "RESTORE FAILED" - the write failed AND putting the backup back failed: the file may be damaged;
-#                            settings.json.handsup-bak-<date>-<id> (named in the message) holds the copy from
-#                            before this run. Each run makes its own backup and never overwrites another (Codex r7).
+#   exit 1 "WRITE FAILED"  - the new settings could not be prepared, written or swapped in, or settings.json
+#                            changed while this ran; settings.json is as it was (or holds the other program's version).
+#   exit 1 "RESTORE FAILED" - the swap failed half-way, or another program's version could not be put back; the
+#                            message names the file in the .claude folder that holds it. Do not run again; tell Riaan.
+# How it writes (v2): only the two values are edited, in the original text; the result goes to a temp file, is
+# checked, and replaces settings.json in one step (File.Replace, keeping this run's own backup
+# settings.json.handsup-bak-<date>-<id>), so settings.json is never half-written.
 # Success prints "AUTO-UPDATE ON" and one line saying what changed, exit 0.
 
 $ErrorActionPreference = 'Stop'
@@ -39,9 +41,8 @@ $bak = Join-Path $dir $bakName
 # (Claude itself finds it on PATH once it is quit and opened again).
 $gitHere = [bool](Get-Command git -ErrorAction SilentlyContinue)
 $stdGit = @("$env:ProgramFiles\Git\cmd\git.exe", "$env:LOCALAPPDATA\Programs\Git\cmd\git.exe")
-# Test seam only (Windows resets ProgramFiles for every new process, so a test cannot move it): the test suite
-# sets this to look in its scratch folder instead. It can only make Git look present or missing.
-if ($env:HANDSUP_TEST_GIT_DIR) { $stdGit = @((Join-Path $env:HANDSUP_TEST_GIT_DIR 'git.exe')) }
+# (The test suite's own copy of this script points the list at its scratch folder at the line below.)
+# <test-seam:git>
 foreach ($g in $stdGit) { if (-not $gitHere -and $g -notmatch '^\\' -and [IO.File]::Exists($g)) { $gitHere = $true } }
 if (-not $gitHere) {
     Say 'GIT MISSING: Git for Windows is not installed, so automatic updates cannot be turned on. Nothing was changed.'
@@ -109,28 +110,46 @@ function Read-SjValue {
     if ($script:sjI -ge $t.Length) { throw 'a value was expected' }
     $ch = $t[$script:sjI]
     if ($ch -eq '{') {
-        $script:sjI++; $o = New-Object Collections.Specialized.OrderedDictionary; Skip-SjWs
-        if ($script:sjI -lt $t.Length -and $t[$script:sjI] -eq '}') { $script:sjI++; $script:sjOut = $o; return }
+        # Where each object starts and where a new member could be inserted (after its last value, or after the
+        # brace when empty), and where each member's value starts and ends, are recorded by path ("R", then each
+        # key, joined by a NUL character, which a key may not contain), outside arrays only.
+        $myPath = $script:sjPath
+        $script:sjI++; $o = New-Object Collections.Specialized.OrderedDictionary; $insert = $script:sjI; Skip-SjWs
+        if ($script:sjI -lt $t.Length -and $t[$script:sjI] -eq '}') {
+            $script:sjI++; if ($null -ne $myPath) { $script:sjObj[$myPath] = @{ Insert = $insert; Count = 0 } }
+            $script:sjOut = $o; return
+        }
         while ($true) {
             Skip-SjWs; $k = Read-SjString; Skip-SjWs
+            if ($k.Contains([string][char]0)) { throw 'a key holds a NUL character' }
             if ($script:sjI -ge $t.Length -or $t[$script:sjI] -ne ':') { throw 'a colon was expected' }
             $script:sjI++
             if ($o.Contains($k)) { throw "the key '$k' appears twice" }
-            Read-SjValue; $o.Add($k, $script:sjOut); Skip-SjWs
+            Skip-SjWs; $vs = $script:sjI
+            $script:sjPath = if ($null -ne $myPath) { $myPath + [string][char]0 + $k } else { $null }
+            Read-SjValue
+            $script:sjPath = $myPath
+            $o.Add($k, $script:sjOut); $insert = $script:sjI
+            if ($null -ne $myPath) { $script:sjVal[$myPath + [string][char]0 + $k] = @($vs, $script:sjI) }
+            Skip-SjWs
             if ($script:sjI -ge $t.Length) { throw 'an object is not closed' }
             if ($t[$script:sjI] -eq ',') { $script:sjI++; continue }
-            if ($t[$script:sjI] -eq '}') { $script:sjI++; $script:sjOut = $o; return }
+            if ($t[$script:sjI] -eq '}') {
+                $script:sjI++; if ($null -ne $myPath) { $script:sjObj[$myPath] = @{ Insert = $insert; Count = $o.Count } }
+                $script:sjOut = $o; return
+            }
             throw 'a comma or } was expected'
         }
     }
     if ($ch -eq '[') {
+        $myPath = $script:sjPath; $script:sjPath = $null
         $script:sjI++; $a = New-Object 'Collections.Generic.List[object]'; Skip-SjWs
-        if ($script:sjI -lt $t.Length -and $t[$script:sjI] -eq ']') { $script:sjI++; $script:sjOut = $a; return }
+        if ($script:sjI -lt $t.Length -and $t[$script:sjI] -eq ']') { $script:sjI++; $script:sjPath = $myPath; $script:sjOut = $a; return }
         while ($true) {
             Read-SjValue; $a.Add($script:sjOut); Skip-SjWs
             if ($script:sjI -ge $t.Length) { throw 'an array is not closed' }
             if ($t[$script:sjI] -eq ',') { $script:sjI++; continue }
-            if ($t[$script:sjI] -eq ']') { $script:sjI++; $script:sjOut = $a; return }
+            if ($t[$script:sjI] -eq ']') { $script:sjI++; $script:sjPath = $myPath; $script:sjOut = $a; return }
             throw 'a comma or ] was expected'
         }
     }
@@ -143,7 +162,9 @@ function Read-SjValue {
     throw 'not valid JSON'
 }
 function Read-StrictJson([string]$t) {
-    $script:sjT = $t; $script:sjI = 0
+    $script:sjT = $t; $script:sjI = 0; $script:sjPath = 'R'
+    $script:sjObj = New-Object 'Collections.Generic.Dictionary[string,object]'
+    $script:sjVal = New-Object 'Collections.Generic.Dictionary[string,object]'
     Read-SjValue; $v = $script:sjOut; Skip-SjWs
     if ($script:sjI -ne $t.Length) { throw 'more text after the JSON value' }
     return , $v
@@ -212,16 +233,20 @@ if (Has-Prop $ekm 'ross') {
     $entry = Get-Prop $ekm 'ross'
     if (-not (Is-Obj $entry) -or -not (Is-Obj (Get-Prop $entry 'source'))) { Refuse 2 $other }
     $cur = Get-Prop $entry 'source'
-    # Only fields this script knows are accepted; anything else in the entry or its source is not dropped silently
-    # by the rewrite: the run refuses instead (Codex r7).
+    # Only the fields each source kind has are accepted; anything else (say a "path" on a GitHub source, which would
+    # pick another marketplace inside the repository) is refused, never dropped or ignored (Codex r7, rung 2).
+    $allowed = switch ([string](Get-Prop $cur 'source')) { 'github' { @('source', 'repo', 'ref') } 'directory' { @('source', 'path') } default { @() } }
     foreach ($pn in $entry.PSObject.Properties.Name) { if ('source', 'autoUpdate' -notcontains $pn) { Refuse 2 $other } }
-    foreach ($pn in $cur.PSObject.Properties.Name) { if ('source', 'repo', 'ref', 'path' -notcontains $pn) { Refuse 2 $other } }
+    foreach ($pn in $cur.PSObject.Properties.Name) { if ($allowed -notcontains $pn) { Refuse 2 $other } }
 } else {
     $entry = $null; $cur = $null
     $kf = Join-Path $dir 'plugins\known_marketplaces.json'
     if ([IO.File]::Exists($kf)) {
-        try { $k = [IO.File]::ReadAllText($kf) | ConvertFrom-Json } catch { Refuse 1 'CANNOT READ: Claude''s list of plugin marketplaces could not be read. Nothing was changed.' }
-        if (Has-Prop $k 'ross') {
+        # Its absence of "ross" is used as evidence, so it must be read as strictly as settings.json (rung 2).
+        try { $kText = Get-Text ([IO.File]::ReadAllBytes($kf)); $kTree = Read-StrictJson $kText; $k = $kText | ConvertFrom-Json } catch { Refuse 1 'CANNOT READ: Claude''s list of plugin marketplaces could not be read. Nothing was changed.' }
+        if ($kTree -isnot [Collections.Specialized.OrderedDictionary] -or -not (Is-Obj $k)) { Refuse 1 'CANNOT READ: Claude''s list of plugin marketplaces is not a JSON object. Nothing was changed.' }
+        if ($kTree.Contains('ross')) {
+            if (-not (Is-Obj (Get-Prop $k 'ross'))) { Refuse 2 $other }
             $cur = Get-Prop (Get-Prop $k 'ross') 'source'
             if (-not (Is-Obj $cur)) { Refuse 2 $other }
         }
@@ -242,106 +267,111 @@ if ($was -eq 'github' -and $au -is [bool] -and $au -and $fv -is [string] -and $f
     exit 0
 }
 
-# 5. Change only the two values. (A "ref" pin on the GitHub source is dropped: it would stop updates.)
-if ($null -eq $ekm) { $ekm = New-Object pscustomobject; $s | Add-Member -NotePropertyName 'extraKnownMarketplaces' -NotePropertyValue $ekm -Force }
-$new = [pscustomobject][ordered]@{ source = [pscustomobject][ordered]@{ source = 'github'; repo = $repo }; autoUpdate = $true }
-$ekm | Add-Member -NotePropertyName 'ross' -NotePropertyValue $new -Force
-if ($null -eq $envBlock) { $envBlock = New-Object pscustomobject; $s | Add-Member -NotePropertyName 'env' -NotePropertyValue $envBlock -Force }
-$envBlock | Add-Member -NotePropertyName 'FORCE_AUTOUPDATE_PLUGINS' -NotePropertyValue '1' -Force
-try { $json = $s | ConvertTo-Json -Depth 100 } catch { Refuse 1 "WRITE FAILED: the new settings could not be prepared ($($_.Exception.Message)). Nothing was changed." }
+# 5. Change only the two values, as TEXT EDITS: the two value spans are replaced (or the two members inserted) in the
+#    original text, and every other byte of settings.json stays exactly as it was (approach v2, after the review
+#    ladder: no whole-file rewrite). A "ref" pin goes with the old ross value: it would stop updates.
+$rossJson = '{ "source": { "source": "github", "repo": "' + $repo + '" }, "autoUpdate": true }'
+$forceJson = '"1"'
+$base = if ($exists) { $text } else { '{}' }
+try { $null = Read-StrictJson $base } catch { Refuse 1 'CANNOT READ: settings.json is not valid JSON. Nothing was changed.' }
+$sep = [string][char]0
+$edits = New-Object 'Collections.Generic.List[object]'   # each: @(start, end, newText)
+$rootAdds = New-Object 'Collections.Generic.List[string]'
+foreach ($t in @(@('extraKnownMarketplaces', 'ross', $rossJson), @('env', 'FORCE_AUTOUPDATE_PLUGINS', $forceJson))) {
+    $blk = $t[0]; $key = $t[1]; $val = $t[2]
+    $blkPath = 'R' + $sep + $blk
+    $member = (Get-SjStr $key) + ': ' + $val
+    if ($script:sjVal.ContainsKey($blkPath + $sep + $key)) {
+        $sp = $script:sjVal[$blkPath + $sep + $key]; $edits.Add(@($sp[0], $sp[1], $val))
+    } elseif ($script:sjObj.ContainsKey($blkPath)) {
+        $ob = $script:sjObj[$blkPath]; $edits.Add(@($ob.Insert, $ob.Insert, ($(if ($ob.Count -gt 0) { ', ' } else { '' }) + $member)))
+    } elseif ($script:sjVal.ContainsKey($blkPath)) {
+        # Present as null (checked above: any other non-object was refused).
+        $sp = $script:sjVal[$blkPath]; $edits.Add(@($sp[0], $sp[1], ('{ ' + $member + ' }')))
+    } else {
+        $rootAdds.Add((Get-SjStr $blk) + ': { ' + $member + ' }')
+    }
+}
+if ($rootAdds.Count) {
+    $ob = $script:sjObj['R']
+    $edits.Add(@($ob.Insert, $ob.Insert, ($(if ($ob.Count -gt 0) { ', ' } else { '' }) + [string]::Join(', ', $rootAdds.ToArray()))))
+}
+$json = $base
+foreach ($e in @($edits.ToArray() | Sort-Object { [int]$_[0] } -Descending)) {
+    if (@($e).Count -ne 3) { Refuse 1 'WRITE FAILED: the new settings could not be prepared (internal edit error). Nothing was changed; tell Riaan.' } $json = $json.Substring(0, [int]$e[0]) + [string]$e[2] + $json.Substring([int]$e[1]) }
 
-# Everything except the two values must come back exactly as written in the original file: every key, string and
-# number text, compared losslessly. If PowerShell would change anything (say, round a long decimal), refuse.
-try { $restBefore = Get-RestLossless $(if ($exists) { $text } else { '{}' }); $same = ($restBefore -ceq (Get-RestLossless $json)) } catch { $same = $false }
-if (-not $same) { Refuse 1 'WRITE FAILED: rewriting settings.json would have changed other settings. Nothing was changed; tell Riaan.' }
+# Check the result before anything is written: strict JSON, the two values exactly as intended, and everything else
+# identical (compared losslessly; by construction it is the same text).
+function Test-Result([string]$t) {
+    $tree = Read-StrictJson $t
+    if ($tree -isnot [Collections.Specialized.OrderedDictionary]) { return 'not a JSON object' }
+    $ek = $tree['extraKnownMarketplaces']; $en = $tree['env']
+    if ($ek -isnot [Collections.Specialized.OrderedDictionary] -or -not $ek.Contains('ross')) { return 'the ross entry is missing' }
+    if ((Get-SjCanon $ek['ross']) -cne (Get-SjCanon (Read-StrictJson $rossJson))) { return 'the ross entry is not the intended one' }
+    if ($en -isnot [Collections.Specialized.OrderedDictionary] -or $en['FORCE_AUTOUPDATE_PLUGINS'] -cne $forceJson) { return 'FORCE_AUTOUPDATE_PLUGINS is not "1"' }
+    if ((Get-RestLossless $t) -cne $script:restBefore) { return 'other settings would change' }
+    return ''
+}
+try { $script:restBefore = Get-RestLossless $base; $why = Test-Result $json } catch { $why = $_.Exception.Message }
+if ($why) { Refuse 1 "WRITE FAILED: the new settings could not be prepared safely ($why). Nothing was changed; tell Riaan." }
 
-# 6. Back up (a failed backup stops here, before anything is written), then write (UTF-8, no BOM) while holding
-#    settings.json open for this run alone, and only if it still holds exactly the bytes first read: Claude or another
-#    program may have saved it while this ran, and that change must not be overwritten. The read-back, and putting
-#    the old bytes back if anything fails, happen through the same exclusive handle, before it is let go.
+# 6. Write. The new text goes to a private temp file beside settings.json, is read back and checked, and then takes
+#    settings.json's place in one step: File.Replace for an existing file (the old file becomes this run's own backup,
+#    settings.json.handsup-bak-<date>-<id>), File.Move (which never overwrites) for a new one. settings.json is never
+#    truncated or half-written, so a crash or power cut at any point leaves either the old file or the new one.
 #    (Lines "# <test-seam:...>" are comments; only the test suite's own copy of this script puts code there.)
 function Get-B64($bytes) { if ($null -eq $bytes) { return '' } return [Convert]::ToBase64String([byte[]]$bytes) }
-if ($exists) {
-    try {
-        # <test-seam:before-backup>
-        $bs = New-Object IO.FileStream($bak, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-        try { $bs.Write($origBytes, 0, $origBytes.Length); $bs.Flush($true) } finally { $bs.Dispose() }
-        if ((Get-B64 ([IO.File]::ReadAllBytes($bak))) -cne (Get-B64 $origBytes)) { throw 'the backup copy does not match settings.json' }
-    } catch { Refuse 1 "WRITE FAILED: the backup copy could not be made ($($_.Exception.Message)). Nothing was changed." }
-}
 $newBytes = (New-Object Text.UTF8Encoding $false).GetBytes($json)
-$wantOld = if ($exists) { Get-B64 $origBytes } else { '' }
-function Read-Handle($fs) { $m = New-Object IO.MemoryStream; $fs.Position = 0; $fs.CopyTo($m); return , $m.ToArray() }
-function Invoke-LockedWrite {
-    $fs = $null
-    try {
-        try {
-            $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-        } catch { return "BUSY|$($_.Exception.Message)" }
-        try { $same = ((Get-B64 (Read-Handle $fs)) -ceq $wantOld) } catch { return "READ|$($_.Exception.Message)" }
-        if (-not $same) { return 'CHANGED|' }
-        try {
-            $fs.Position = 0; $fs.SetLength(0); $fs.Write($newBytes, 0, $newBytes.Length); $fs.Flush($true)
-            # <test-seam:after-write>
-            $readText = Get-Text (Read-Handle $fs); $chk = $readText | ConvertFrom-Json
-            $e = $chk.extraKnownMarketplaces.ross
-            if ($e.source.source -ne 'github' -or $e.source.repo -ne $repo -or $e.autoUpdate -ne $true -or [string]$chk.env.FORCE_AUTOUPDATE_PLUGINS -ne '1') { throw 'the read-back does not match' }
-            if ($restBefore -cne (Get-RestLossless $readText)) { throw 'other settings changed on disk' }
-            return 'OK|'
-        } catch {
-            $why = $_.Exception.Message
-            try {
-                # <test-seam:restore>
-                $fs.Position = 0; $fs.SetLength(0)
-                $fs.Write($origBytes, 0, $origBytes.Length)
-                $fs.Flush($true)
-                if ((Get-B64 (Read-Handle $fs)) -cne $wantOld) { throw 'the old settings did not come back' }
-                return "RESTORED|$why"
-            } catch { return "RESTOREFAIL|$why" }
+$tmp = Join-Path $dir ('settings.json.handsup-new-' + [guid]::NewGuid().ToString('N'))
+function Remove-Tmp { if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } } }
+try {
+    $fs = New-Object IO.FileStream($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try { $fs.Write($newBytes, 0, $newBytes.Length); $fs.Flush($true) } finally { $fs.Dispose() }
+    # <test-seam:after-tmp>
+    if ((Get-B64 ([IO.File]::ReadAllBytes($tmp))) -cne (Get-B64 $newBytes)) { throw 'the new file does not read back as written' }
+} catch { Remove-Tmp; Refuse 1 "WRITE FAILED: the new settings could not be written ($($_.Exception.Message)). Nothing was changed." }
+
+if (-not $exists) {
+    # <test-seam:before-move>
+    if ([IO.File]::Exists($file)) { Remove-Tmp; Refuse 1 'WRITE FAILED: settings.json changed while this ran. Nothing was changed; run this again.' }
+    try { [IO.File]::Move($tmp, $file) } catch {
+        Remove-Tmp
+        if ([IO.File]::Exists($file)) { Refuse 1 'WRITE FAILED: settings.json changed while this ran. Nothing was changed; run this again.' }
+        Refuse 1 "WRITE FAILED: the new settings could not be put in place ($($_.Exception.Message)). Nothing was changed."
+    }
+} else {
+    # Still the bytes this run read? Then swap. (Anything saved in the short gap before the swap is caught below.)
+    try { $nowBytes = [IO.File]::ReadAllBytes($file) } catch { Remove-Tmp; Refuse 1 "WRITE FAILED: settings.json could not be read again ($($_.Exception.Message)). Nothing was changed." }
+    if ((Get-B64 $nowBytes) -cne (Get-B64 $origBytes)) { Remove-Tmp; Refuse 1 'WRITE FAILED: settings.json changed while this ran. Nothing was changed; run this again.' }
+    # <test-seam:before-replace>
+    try { [IO.File]::Replace($tmp, $file, $bak) } catch {
+        $err = $_.Exception.Message
+        Remove-Tmp
+        # Replace can fail after moving the old file to the backup name; then the backup is moved back.
+        if (-not [IO.File]::Exists($file) -and [IO.File]::Exists($bak)) {
+            try { [IO.File]::Move($bak, $file) } catch { }
+            if ([IO.File]::Exists($file) -and (Get-B64 ([IO.File]::ReadAllBytes($file))) -ceq (Get-B64 $origBytes)) { Refuse 1 "WRITE FAILED: $err. Your settings were put back as they were." }
+            Refuse 1 "RESTORE FAILED: $err, and putting the old settings back also failed. Claude's settings file may be missing; the copy from before this run is $bakName in the .claude folder. Do not run this again; tell Riaan."
         }
-    } finally {
-        if ($fs) { try { $fs.Dispose() } catch { } }
+        Refuse 1 "WRITE FAILED: the new settings could not be put in place ($err). Nothing was changed."
     }
-}
-# No settings.json yet: never create it in place (a failure would leave an empty, invalid file, and cleaning that up
-# could remove a file another program made meanwhile; Codex r4). Write a private temp file next to it, check it
-# through its own handle, then move it into place; the move refuses when a settings.json has appeared meanwhile.
-function Invoke-NewWrite {
-    $tmp = Join-Path $dir ('settings.json.handsup-new-' + [guid]::NewGuid().ToString('N'))
-    $fs = $null; $moved = $false
-    try {
+    # The backup is what settings.json held at the moment of the swap. If that is not what this run read, another
+    # program saved settings.json in the gap: put its version back, in one step, and refuse.
+    $bakBytes = $null
+    try { $bakBytes = [IO.File]::ReadAllBytes($bak) } catch { }
+    if ((Get-B64 $bakBytes) -cne (Get-B64 $origBytes)) {
         try {
-            $fs = New-Object IO.FileStream($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
-            $fs.Write($newBytes, 0, $newBytes.Length); $fs.Flush($true)
-            # <test-seam:new-after-write>
-            $readText = Get-Text (Read-Handle $fs); $chk = $readText | ConvertFrom-Json
-            $e = $chk.extraKnownMarketplaces.ross
-            if ($e.source.source -ne 'github' -or $e.source.repo -ne $repo -or $e.autoUpdate -ne $true -or [string]$chk.env.FORCE_AUTOUPDATE_PLUGINS -ne '1') { throw 'the read-back does not match' }
-            if ($restBefore -cne (Get-RestLossless $readText)) { throw 'other settings changed in the new file' }
-        } catch { return "NEWFAIL|$($_.Exception.Message)" }
-        $fs.Dispose(); $fs = $null
-        # <test-seam:before-move>
-        if ([IO.File]::Exists($file)) { return 'CHANGED|' }
-        try { [IO.File]::Move($tmp, $file); $moved = $true } catch { if ([IO.File]::Exists($file)) { return 'CHANGED|' } return "NEWFAIL|$($_.Exception.Message)" }
-        return 'OK|'
-    } finally {
-        if ($fs) { try { $fs.Dispose() } catch { } }
-        # Only this run's own temp file is ever removed; settings.json itself is never deleted.
-        if (-not $moved -and [IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } }
+            # <test-seam:before-swap-back>
+            [IO.File]::Replace($bak, $file, [NullString]::Value)   # (plain $null reaches .NET as an empty path)
+            Refuse 1 'WRITE FAILED: settings.json changed while this ran; that newer version was put back. Run this again.'
+        } catch [System.Management.Automation.ExitException] { throw } catch {
+            Refuse 1 "RESTORE FAILED: settings.json changed while this ran, and putting that version back failed ($($_.Exception.Message)). It is $bakName in the .claude folder. Do not run this again; tell Riaan."
+        }
     }
 }
-# <test-seam:before-lock>
-$res = if ($exists) { [string](Invoke-LockedWrite) } else { [string](Invoke-NewWrite) }
-$kindOut = $res.Split('|')[0]; $why = $res.Substring($kindOut.Length + 1)
-switch ($kindOut) {
-    'OK' { }
-    'BUSY' { Refuse 1 "WRITE FAILED: settings.json is in use ($why). Nothing was changed; quit Claude and run this again." }
-    'READ' { Refuse 1 "WRITE FAILED: settings.json could not be read again ($why). Nothing was changed." }
-    'CHANGED' { Refuse 1 'WRITE FAILED: settings.json changed while this ran. Nothing was changed; run this again.' }
-    'NEWFAIL' { Refuse 1 "WRITE FAILED: the new settings.json could not be written ($why). Nothing was changed." }
-    'RESTORED' { Refuse 1 "WRITE FAILED: $why. Your settings were put back as they were." }
-    default { Refuse 1 "RESTORE FAILED: $why, and putting the old settings back also failed. Claude's settings file may be damaged; the copy from before this run is $bakName in the .claude folder. Do not run this again; tell Riaan." }
-}
+# Read back what is now in place.
+try { $why = Test-Result (Get-Text ([IO.File]::ReadAllBytes($file))) } catch { $why = $_.Exception.Message }
+if ($why) { Refuse 1 "WRITE FAILED: settings.json changed again right after this run wrote it ($why). Run this again." }
 
 Say 'AUTO-UPDATE ON'
 switch ($was) {

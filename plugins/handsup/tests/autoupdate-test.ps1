@@ -42,21 +42,22 @@ function Run([switch]$NoGit, [switch]$GitInstalledNotOnPath, [string]$With = $sc
     $env:USERPROFILE = $Root
     if ($NoGit -or $GitInstalledNotOnPath) {
         $env:Path = (($realPath -split ';') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'git.exe')) -and -not (Test-Path -LiteralPath (Join-Path $_ 'git.cmd')) }) -join ';'
-        $pf = Join-Path $Root 'pf'; $env:HANDSUP_TEST_GIT_DIR = Join-Path $pf 'Git\cmd'
+        $pf = Join-Path $Root 'pf'
+        $With = New-SeamCopy 'git' ("`$stdGit = @('" + (Join-Path $pf 'Git\cmd\git.exe') + "')") $With
         if (Test-Path -LiteralPath $pf) { Remove-Item -LiteralPath $pf -Recurse -Force }
         if ($GitInstalledNotOnPath) { New-Item -ItemType Directory -Force (Join-Path $pf 'Git\cmd') | Out-Null; Set-Content (Join-Path $pf 'Git\cmd\git.exe') 'x' }
     }
     try { $o = powershell -NoProfile -ExecutionPolicy Bypass -File $With 2>&1 | Out-String; $script:code = $LASTEXITCODE }
-    finally { $env:USERPROFILE = $realProfile; $env:Path = $realPath; Remove-Item Env:HANDSUP_TEST_GIT_DIR -ErrorAction SilentlyContinue }
+    finally { $env:USERPROFILE = $realProfile; $env:Path = $realPath }
     return $o
 }
 # Fault injection without anything in the shipped script: a copy in the scratch folder gets code at one of its
 # "# <test-seam:NAME>" comment lines (Codex r3). The copy must differ from the script, or the test is void.
-function New-SeamCopy([string]$seam, [string]$code) {
-    $t = [IO.File]::ReadAllText($script)
+function New-SeamCopy([string]$seam, [string]$code, [string]$From = $script) {
+    $t = [IO.File]::ReadAllText($From)
     $m = "# <test-seam:$seam>"
     if (([regex]::Matches($t, [regex]::Escape($m))).Count -ne 1) { throw "seam $seam not found exactly once" }
-    $copy = Join-Path $Root "seam-$seam.ps1"
+    $copy = Join-Path $Root ("seam-$seam-" + [guid]::NewGuid().ToString('N').Substring(0, 6) + '.ps1')
     [IO.File]::WriteAllText($copy, $t.Replace($m, $code), (New-Object Text.UTF8Encoding $false))
     if ([IO.File]::ReadAllText($copy) -eq $t) { throw "seam $seam did not apply" }
     return $copy
@@ -131,16 +132,13 @@ $o = Run
 $raw = [IO.File]::ReadAllText($file)
 Check 'date-like strings, a 16-digit number and deep nesting come back unchanged in the file text' ($code -eq 0 -and $raw.Contains('2026-12-11T10:00:00Z') -and $raw.Contains('9007199254740993') -and $raw.Contains('Date(1700000000000)') -and (($raw | ConvertFrom-Json).deep.a.b.c.d.e.Count -eq 3))
 
-# 3c. Codex r1 P1: a backup that cannot be made stops the run before anything is written, and an old backup
-#     from an earlier run is never copied over the settings.
-Reset $zip
-$o = Run -With (New-SeamCopy 'before-backup' "`$bak = Join-Path `$dir 'no-such-folder\x'")
-Check 'backup cannot be made: exit 1, WRITE FAILED, settings untouched' ($code -eq 1 -and $o -match 'WRITE FAILED: the backup copy could not be made' -and ([IO.File]::ReadAllText($file) -eq $zip))
+# 3c. v2 write path: a temp file, checked, then swapped in with File.Replace; this run's own backup is the old file.
+function Get-Temps { return @(Get-ChildItem -LiteralPath $dir -Force -Filter 'settings.json.handsup-new-*') }
 Reset $zip
 $stale = Join-Path $dir $staleName
 [IO.File]::WriteAllText($stale, '{ "stale": "backup from an earlier run" }')
 $o = Run
-Check 'an old backup is left alone and never restored; this run makes its own' ($code -eq 0 -and ([IO.File]::ReadAllText($stale) -eq '{ "stale": "backup from an earlier run" }') -and ([IO.File]::ReadAllText((Get-Bak)) -eq $zip) -and (Is-On ([IO.File]::ReadAllText($file))))
+Check 'an old backup is left alone; this run''s backup is the old file; no temp file left' ($code -eq 0 -and ([IO.File]::ReadAllText($stale) -eq '{ "stale": "backup from an earlier run" }') -and ([IO.File]::ReadAllText((Get-Bak)) -eq $zip) -and (Is-On ([IO.File]::ReadAllText($file))) -and (Get-Temps).Count -eq 0)
 # Codex r7: two runs never share a backup: each keeps its own original.
 Reset '{ "model": "first" }'
 $o1 = Run
@@ -150,43 +148,54 @@ $o2 = Run
 $b2 = Get-Bak
 Check 'two runs make two different backups, each holding its own original' ($b1 -ne $b2 -and ([IO.File]::ReadAllText($b1) -eq '{ "model": "first" }') -and ([IO.File]::ReadAllText($b2) -eq '{ "model": "second" }'))
 
-# 3d. Codex r1 P1 / r3: the write fails and the restore fails too: say so, never "put back".
+# 3d. Failures before the swap change nothing and leave no temp file.
 Reset $zip
-$o = Run -With (New-SeamCopy 'after-write' "throw 'test: fails after the write'")
-Check 'write fails, restore works: exit 1, WRITE FAILED ... put back, file bytes equal the original' ($code -eq 1 -and $o -match 'WRITE FAILED: test: fails after the write' -and $o -match 'put back as they were' -and ([IO.File]::ReadAllText($file) -eq $zip))
+$o = Run -With (New-SeamCopy 'after-tmp' "throw 'test: the temp file fails'")
+Check 'temp file fails: exit 1, WRITE FAILED, nothing changed, no temp left' ($code -eq 1 -and $o -match 'WRITE FAILED: the new settings could not be written' -and $o -match 'Nothing was changed' -and ([IO.File]::ReadAllText($file) -eq $zip) -and (Get-Temps).Count -eq 0)
 Reset $zip
-$t = [IO.File]::ReadAllText($script).Replace('# <test-seam:after-write>', "throw 'test: fails after the write'").Replace('# <test-seam:restore>', "throw 'test: restore fails'")
-$both = Join-Path $Root 'seam-both.ps1'; [IO.File]::WriteAllText($both, $t, (New-Object Text.UTF8Encoding $false))
+$o = Run -With (New-SeamCopy 'before-replace' "`$bak = Join-Path `$dir 'no-such-folder\x'")
+Check 'the swap itself fails (backup path unusable): exit 1, WRITE FAILED, nothing changed, no temp left' ($code -eq 1 -and $o -match 'WRITE FAILED' -and ([IO.File]::ReadAllText($file) -eq $zip) -and (Get-Temps).Count -eq 0)
+# Rung 2: the process dies just before the swap (a crash, a power cut): settings.json is untouched.
+Reset $zip
+$o = Run -With (New-SeamCopy 'before-replace' '[Environment]::Exit(9)')
+Check 'process killed just before the swap: settings.json is exactly the old file' ($code -eq 9 -and ([IO.File]::ReadAllText($file) -eq $zip))
+Reset $zip
+$o = Run -With (New-SeamCopy 'after-tmp' '[Environment]::Exit(9)')
+Check 'process killed after writing the temp file: settings.json is exactly the old file' ($code -eq 9 -and ([IO.File]::ReadAllText($file) -eq $zip))
+# A read-only settings.json, or one held open by another program, cannot be replaced: nothing changes.
+Reset $zip
+(Get-Item -LiteralPath $file).IsReadOnly = $true
+try { $o = Run } finally { (Get-Item -LiteralPath $file).IsReadOnly = $false }
+Check 'read-only settings.json: exit 1, WRITE FAILED, nothing changed, no temp left' ($code -eq 1 -and $o -match 'WRITE FAILED' -and $o -match 'Nothing was changed' -and ([IO.File]::ReadAllText($file) -eq $zip) -and (Get-Temps).Count -eq 0)
+Reset $zip
+$hold = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try { $o = Run } finally { $hold.Dispose() }
+Check 'settings.json held open by another program: exit 1, WRITE FAILED, unchanged' ($code -eq 1 -and $o -match 'WRITE FAILED' -and ([IO.File]::ReadAllText($file) -eq $zip))
+
+# 3d2. Another program saves settings.json while this runs: its version is never lost.
+Reset $zip
+$o = Run -With (New-SeamCopy 'after-tmp' "[IO.File]::AppendAllText(`$file, ' ')")
+Check 'changed before the swap: exit 1, WRITE FAILED, caught by the compare (not the swap-back), the other version kept, no temp left' ($code -eq 1 -and $o -match 'changed while this ran. Nothing was changed; run this again' -and $o -notmatch 'put back' -and ([IO.File]::ReadAllText($file) -eq ($zip + ' ')) -and (Get-Temps).Count -eq 0)
+Reset $zip
+$o = Run -With (New-SeamCopy 'before-replace' "[IO.File]::AppendAllText(`$file, ' ')")
+Check 'changed in the gap just before the swap: the other version is put back, exit 1' ($code -eq 1 -and $o -match 'that newer version was put back' -and ([IO.File]::ReadAllText($file) -eq ($zip + ' ')))
+Reset $zip
+$t2 = [IO.File]::ReadAllText($script).Replace('# <test-seam:before-replace>', "[IO.File]::AppendAllText(`$file, ' ')").Replace('# <test-seam:before-swap-back>', "throw 'test: swap back fails'")
+$both = Join-Path $Root 'seam-both.ps1'; [IO.File]::WriteAllText($both, $t2, (New-Object Text.UTF8Encoding $false))
 $o = Run -With $both
-Check 'write and restore both fail: exit 1, RESTORE FAILED (not "put back"), backup holds the original' ($code -eq 1 -and $o -match 'RESTORE FAILED' -and $o -notmatch 'put back as they were' -and ([IO.File]::ReadAllText((Get-Bak)) -eq $zip) -and $o.Contains((Split-Path (Get-Bak) -Leaf)))
+Check 'putting the other version back fails: exit 1, RESTORE FAILED naming the file that holds it' ($code -eq 1 -and $o -match 'RESTORE FAILED' -and $o.Contains((Split-Path (Get-Bak) -Leaf)) -and ([IO.File]::ReadAllText((Get-Bak)) -eq ($zip + ' ')))
+
 # Codex r4: with no settings.json, it is never created in place: a temp file is written, checked, then moved in.
-function Get-Temps { return @(Get-ChildItem -LiteralPath $dir -Force -Filter 'settings.json.handsup-new-*') }
 Reset $null
-$o = Run -With (New-SeamCopy 'new-after-write' "throw 'test: fails after the write'")
-Check 'no settings.json before, write fails: exit 1, WRITE FAILED, nothing changed, no settings.json and no temp file left' ($code -eq 1 -and $o -match 'WRITE FAILED: the new settings.json could not be written' -and $o -match 'Nothing was changed' -and -not (Test-Path -LiteralPath $file) -and (Get-Temps).Count -eq 0)
+$o = Run -With (New-SeamCopy 'after-tmp' "throw 'test: fails after the write'")
+Check 'no settings.json before, write fails: exit 1, WRITE FAILED, no settings.json and no temp file left' ($code -eq 1 -and $o -match 'WRITE FAILED: the new settings could not be written' -and -not (Test-Path -LiteralPath $file) -and (Get-Temps).Count -eq 0)
 Reset $null
 $o = Run -With (New-SeamCopy 'before-move' "[IO.File]::WriteAllText(`$file, '{ `"theirs`": true }')")
 Check 'no settings.json before, another program makes one meanwhile: exit 1, theirs kept, no temp file left' ($code -eq 1 -and $o -match 'changed while this ran' -and ([IO.File]::ReadAllText($file) -eq '{ "theirs": true }') -and (Get-Temps).Count -eq 0)
 Reset $null
 $o = Run
 Check 'no settings.json before: created through the temp file, on, no temp file left' ($code -eq 0 -and (Is-On ([IO.File]::ReadAllText($file))) -and (Get-Temps).Count -eq 0)
-# A read-only settings.json cannot be opened for writing: refused before anything is written.
-Reset $zip
-(Get-Item -LiteralPath $file).IsReadOnly = $true
-try { $o = Run } finally { (Get-Item -LiteralPath $file).IsReadOnly = $false }
-Check 'read-only settings.json: exit 1, WRITE FAILED, nothing changed' ($code -eq 1 -and $o -match 'WRITE FAILED' -and $o -match 'Nothing was changed' -and ([IO.File]::ReadAllText($file) -eq $zip))
-
-# 3d2. Codex r2: settings.json changed by someone else while this ran is never overwritten.
-Reset $zip
-$o = Run -With (New-SeamCopy 'before-lock' "[IO.File]::AppendAllText(`$file, ' ')")
-Check 'changed while running: exit 1, WRITE FAILED, the other change kept, ours not written' ($code -eq 1 -and $o -match 'changed while this ran' -and ([IO.File]::ReadAllText($file) -eq ($zip + ' ')))
-# Held open by another program without sharing: refused, nothing written.
-Reset $zip
-$hold = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
-try { $o = Run } finally { $hold.Dispose() }
-Check 'settings.json held open by another program: exit 1, WRITE FAILED, unchanged' ($code -eq 1 -and $o -match 'WRITE FAILED' -and ([IO.File]::ReadAllText($file) -eq $zip))
-# Codex r3: no fault-injection switch ships in the script.
-Check 'the shipped script reads no HANDSUP_TEST_ variable other than the Git-folder seam' (@([regex]::Matches([IO.File]::ReadAllText($script), 'HANDSUP_TEST_\w+') | ForEach-Object Value | Sort-Object -Unique) -join ',' -eq 'HANDSUP_TEST_GIT_DIR')
+Check 'the shipped script reads no HANDSUP_TEST_ variable at all (every fault seam is a comment line)' (-not ([IO.File]::ReadAllText($script) -match 'HANDSUP_TEST_'))
 
 # 3e. Codex r1 P1: a folder registered as "ross" that is not a copy of this repository is left alone.
 $strangeJson = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "directory", "path": "' + $strange.Replace('\', '\\') + '" } } } }'
@@ -246,29 +255,29 @@ foreach ($bad in @('{ "model": "opus", }', "{ // a comment`n `"model`": `"opus`"
     $o = Run
     Check "not strict JSON ($($bad.Replace("`n", ' '))): exit 1, CANNOT READ, file unchanged" ($code -eq 1 -and $o -match 'CANNOT READ' -and ([IO.File]::ReadAllText($file) -eq $bad))
 }
-# Codex r6: a value PowerShell would change (a long decimal is rounded) is never written back changed.
-$long = '{ "ratio": 1.234567890123456789, "model": "opus" }'
-Reset $long
-$o = Run
-$now = [IO.File]::ReadAllText($file)
-Check "a long decimal: kept digit for digit, or refused with the file unchanged (exit $code)" $(if ($code -eq 0) { $now.Contains('1.234567890123456789') } else { $o -match 'would have changed other settings' -and $now -eq $long })
-# A value PowerShell really does rewrite (an exponent becomes plain digits) is refused, never written back changed.
-$expo = '{ "big": 1e5, "model": "opus" }'
-Reset $expo
-$o = Run
-Check 'a number PowerShell rewrites (1e5): exit 1, WRITE FAILED (would have changed other settings), file unchanged' ($code -eq 1 -and $o -match 'would have changed other settings' -and ([IO.File]::ReadAllText($file) -eq $expo))
-# A date string with an offset and escaped characters either come back exactly or the run refuses; never changed.
+# v2: only the two values are edited in the text, so values PowerShell would rewrite are kept byte for byte.
+foreach ($v in @('{ "ratio": 1.234567890123456789, "model": "opus" }', '{ "big": 1e5, "model": "opus" }', '{"compact":true,"n":-0.0,"e":1E+2}')) {
+    Reset $v
+    $o = Run
+    $now = [IO.File]::ReadAllText($file)
+    Check "values kept as written ($v): exit 0, on, and the original text is still there up to its last brace" ($code -eq 0 -and (Is-On $now) -and $now.StartsWith($v.Substring(0, $v.LastIndexOf('}')).TrimEnd()))
+}
 $bs = [string][char]92
 $dates = '{ "when": "2026-12-11T10:00:00+02:00", "esc": "a' + $bs + 'u00e9' + $bs + 'n' + $bs + '"q' + $bs + '"' + $bs + '/", "model": "opus" }'
 if (-not $dates.Contains($bs + 'u00e9')) { throw 'fixture lost its backslashes' }
 Reset $dates
 $o = Run
 $now = [IO.File]::ReadAllText($file)
-$ok = if ($code -eq 0) { $p = $now | ConvertFrom-Json; ($now.Contains('2026-12-11T10:00:00+02:00') -and $p.esc -ceq ("a" + [char]0xe9 + "`n" + '"q"/')) } else { $code -eq 1 -and $o -match 'would have changed other settings' -and $now -eq $dates }
-Check "a date with an offset and escapes: kept exactly, or refused with the file unchanged (exit $code)" $ok
+Check 'a date with an offset and escapes: exit 0 and the escapes are still written exactly as before' ($code -eq 0 -and $now.StartsWith($dates.Substring(0, $dates.LastIndexOf('}')).TrimEnd()))
+# The zip fixture: everything outside the two edits is the same text (hooks, unicode escapes, spacing).
+Reset $zip
+$o = Run
+$now = [IO.File]::ReadAllText($file)
+$lines = @($zip -split "`n" | Where-Object { $_ -match '"(permissions|hooks|cleanupPeriodDays|when|deep|other)"' })
+Check 'zip fixture: the untouched lines are byte for byte the same' ($code -eq 0 -and $lines.Count -eq 6 -and @($lines | Where-Object { -not $now.Contains($_.TrimEnd()) }).Count -eq 0)
 # Codex r7: fields the script does not know, on the ross entry or its source, are refused, never dropped.
 foreach ($extra in @('"autoUpdate": false, "custom": 1', '"autoUpdate": false')) {
-    foreach ($srcExtra in @(', "branch": "x"', '')) {
+    foreach ($srcExtra in @(', "branch": "x"', ', "path": "sub"', '')) {
         if (-not $extra.Contains('custom') -and -not $srcExtra) { continue }
         $j = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "github", "repo": "RivenOnlineSoftwareServices/ross-plugins"' + $srcExtra + ' }, ' + $extra + ' } } }'
         Reset $j
@@ -282,6 +291,12 @@ $badBytes = [byte[]](0x7B, 0x22, 0x6E, 0x22, 0x3A, 0x22, 0x61, 0xFF, 0x62, 0x22,
 [IO.File]::WriteAllBytes($file, $badBytes)
 $o = Run
 Check 'malformed UTF-8 byte in a string: exit 1, CANNOT READ, bytes unchanged' ($code -eq 1 -and $o -match 'CANNOT READ' -and ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -eq [Convert]::ToBase64String($badBytes)))
+# Rung 2: with no ross entry in settings.json, Claude's own marketplace record must be a clean JSON object.
+foreach ($kj in @('[1, 2]', '"x"', '{ "ross": { "source": { "source": "github", "repo": "a/b" } }, }', '{ "ross": 1, "ross": 2 }', '{ "ross": 5 }', '{ "other": 1, }', '{ "other": [1, 2, ] }', '{ "other": 1, "other": 2 }')) {
+    Reset '{ "model": "opus" }' $kj
+    $o = Run
+    Check "marketplace record not usable ($kj): refused, settings.json unchanged" ($code -ne 0 -and ($o -match 'CANNOT READ' -or $o -match 'OTHER SOURCE') -and ([IO.File]::ReadAllText($file) -eq '{ "model": "opus" }'))
+}
 # Codex r6: "already on" needs the right TYPES: the number 1 is not the string "1", and 1 is not true.
 foreach ($pair in @(@('FORCE_AUTOUPDATE_PLUGINS as the number 1', '"autoUpdate": true', '1'), @('FORCE_AUTOUPDATE_PLUGINS as true', '"autoUpdate": true', 'true'), @('autoUpdate as the number 1', '"autoUpdate": 1', '"1"'))) {
     $j = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "github", "repo": "RivenOnlineSoftwareServices/ross-plugins" }, ' + $pair[1] + ' } }, "env": { "FORCE_AUTOUPDATE_PLUGINS": ' + $pair[2] + ' } }'
