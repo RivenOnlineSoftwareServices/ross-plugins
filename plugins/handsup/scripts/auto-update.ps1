@@ -7,7 +7,8 @@
 #   1. extraKnownMarketplaces.ross becomes the GitHub marketplace RivenOnlineSoftwareServices/ross-plugins with
 #      "autoUpdate": true. A "ross" entry that is a copied folder (the zip install) is switched to GitHub: the next
 #      time Claude starts it fetches the marketplace from GitHub and keeps the installed plugin (measured on Claude
-#      Code 2.1.337, 2026-12-11). Any other "ross" source (another repository, a git URL) is left alone: exit 2.
+#      Code 2.1.337, 2026-12-11). A folder counts only if it is a copy of this repository (its marketplace.json
+#      is named "ross" and lists handsup). Any other "ross" source, or a malformed entry, is left alone: exit 2.
 #   2. env.FORCE_AUTOUPDATE_PLUGINS becomes "1". The Claude desktop app runs Claude Code with its own updater off
 #      (DISABLE_AUTOUPDATER=1), and then plugins update on start only with this variable set (measured the same day).
 # Every other key and value in settings.json is kept.
@@ -15,8 +16,12 @@
 # Refusals change nothing and say why:
 #   exit 2 "GIT MISSING"   - Git for Windows is not installed; Claude Code needs it to fetch a GitHub marketplace.
 #   exit 2 "OTHER SOURCE"  - the "ross" marketplace points somewhere this script does not recognise.
-#   exit 1 "CANNOT READ"   - settings.json is not valid JSON (or cannot be read).
-#   exit 1 "WRITE FAILED"  - writing or the read-back failed; the backup is put back.
+#   exit 1 "CANNOT READ"   - settings.json exists but is empty, not valid JSON, not an object, or has an
+#                            extraKnownMarketplaces/env that is not an object (or cannot be read).
+#   exit 1 "WRITE FAILED"  - the rewrite would change other settings, the backup could not be made, or the
+#                            write/read-back failed and this run's own backup was put back (and checked).
+#   exit 1 "RESTORE FAILED" - the write failed AND putting the backup back failed: the file may be damaged;
+#                            settings.json.handsup-bak holds the copy from before this run.
 # Success prints "AUTO-UPDATE ON" and one line saying what changed, exit 0.
 
 $ErrorActionPreference = 'Stop'
@@ -41,70 +46,119 @@ if (-not $gitHere) {
     exit 2
 }
 
-# 2. Read user settings (a missing file is an empty one).
-$text = ''
-if ([IO.File]::Exists($file)) {
-    try { $text = [IO.File]::ReadAllText($file) } catch { Say "CANNOT READ: settings.json could not be read ($($_.Exception.Message)). Nothing was changed."; exit 1 }
-}
-if ($text.Trim()) {
-    try { $s = $text | ConvertFrom-Json } catch { Say 'CANNOT READ: settings.json is not valid JSON. Nothing was changed.'; exit 1 }
-    # (-is [pscustomobject] is true for almost anything wrapped by PowerShell, so the type name is compared.)
-    if ($null -eq $s -or $s -is [array] -or $s.GetType().FullName -ne 'System.Management.Automation.PSCustomObject') { Say 'CANNOT READ: settings.json does not hold a JSON object. Nothing was changed.'; exit 1 }
+# 2. Read user settings. Only a MISSING file counts as empty settings; an existing file must be a JSON object.
+# -NoEnumerate: a returned array must stay an array (an empty one would otherwise come back as nothing).
+function Get-Prop($o, [string]$n) { if ($null -ne $o -and $o.PSObject.Properties[$n]) { Write-Output -NoEnumerate $o.PSObject.Properties[$n].Value; return } return $null }
+function Has-Prop($o, [string]$n) { return ($null -ne $o -and $null -ne $o.PSObject.Properties[$n]) }
+# (-is [pscustomobject] is true for almost anything PowerShell wraps, so the type name is compared.)
+function Is-Obj($o) { return ($null -ne $o -and $o -isnot [array] -and $o.GetType().FullName -eq 'System.Management.Automation.PSCustomObject') }
+function Refuse([int]$code, [string]$msg) { Say $msg; exit $code }
+
+$exists = [IO.File]::Exists($file)
+$text = $null
+if ($exists) {
+    try { $text = [IO.File]::ReadAllText($file) } catch { Refuse 1 "CANNOT READ: settings.json could not be read ($($_.Exception.Message)). Nothing was changed." }
+    if (-not $text.Trim()) { Refuse 1 'CANNOT READ: settings.json is empty, which is not valid JSON. Nothing was changed.' }
+    try { $s = $text | ConvertFrom-Json } catch { Refuse 1 'CANNOT READ: settings.json is not valid JSON. Nothing was changed.' }
+    if (-not (Is-Obj $s)) { Refuse 1 'CANNOT READ: settings.json does not hold a JSON object. Nothing was changed.' }
 } else { $s = New-Object pscustomobject }
 
-# 3. Which source "ross" has now: the settings entry first, else the record Claude Code keeps.
-function Get-Prop($o, [string]$n) { if ($null -ne $o -and $o.PSObject.Properties[$n]) { return $o.PSObject.Properties[$n].Value } return $null }
+# The two blocks this script writes into must be objects when present; null counts as absent.
+foreach ($blk in 'extraKnownMarketplaces', 'env') {
+    if ((Has-Prop $s $blk) -and $null -ne (Get-Prop $s $blk) -and -not (Is-Obj (Get-Prop $s $blk))) {
+        Refuse 1 "CANNOT READ: settings.json has a '$blk' that is not a JSON object. Nothing was changed."
+    }
+}
 $ekm = Get-Prop $s 'extraKnownMarketplaces'
-$cur = Get-Prop (Get-Prop $ekm 'ross') 'source'
-if ($null -eq $cur) {
-    try { $cur = Get-Prop (Get-Prop ([IO.File]::ReadAllText((Join-Path $dir 'plugins\known_marketplaces.json')) | ConvertFrom-Json) 'ross') 'source' } catch { $cur = $null }
+$envBlock = Get-Prop $s 'env'
+
+# 3. Which "ross" this is. A "ross" settings entry that is present must be a recognised source; only when there is
+#    no entry at all is the record Claude Code keeps (known_marketplaces.json) consulted.
+function Test-HandsUpFolder([string]$path) {
+    # A copied folder counts only if it is a copy of this repository: its marketplace is named "ross" and lists
+    # handsup at ./plugins/handsup, and plugins\handsup\.claude-plugin\plugin.json names handsup.
+    try {
+        if (-not $path -or $path -notmatch '^[A-Za-z]:[\\/]') { return $false }
+        $m = [IO.File]::ReadAllText((Join-Path $path '.claude-plugin\marketplace.json')) | ConvertFrom-Json
+        if ([string]$m.name -ne 'ross') { return $false }
+        $h = @($m.plugins | Where-Object { $_.name -eq 'handsup' })
+        if ($h.Count -ne 1 -or [string]$h[0].source -ne './plugins/handsup') { return $false }
+        $p = [IO.File]::ReadAllText((Join-Path $path 'plugins\handsup\.claude-plugin\plugin.json')) | ConvertFrom-Json
+        return ([string]$p.name -eq 'handsup')
+    } catch { return $false }
+}
+$other = 'OTHER SOURCE: the "ross" plugin marketplace on this computer points somewhere HandsUp does not recognise. Nothing was changed; tell Riaan.'
+if (Has-Prop $ekm 'ross') {
+    $entry = Get-Prop $ekm 'ross'
+    if (-not (Is-Obj $entry) -or -not (Is-Obj (Get-Prop $entry 'source'))) { Refuse 2 $other }
+    $cur = Get-Prop $entry 'source'
+} else {
+    $entry = $null; $cur = $null
+    $kf = Join-Path $dir 'plugins\known_marketplaces.json'
+    if ([IO.File]::Exists($kf)) {
+        try { $k = [IO.File]::ReadAllText($kf) | ConvertFrom-Json } catch { Refuse 1 'CANNOT READ: Claude''s list of plugin marketplaces could not be read. Nothing was changed.' }
+        if (Has-Prop $k 'ross') {
+            $cur = Get-Prop (Get-Prop $k 'ross') 'source'
+            if (-not (Is-Obj $cur)) { Refuse 2 $other }
+        }
+    }
 }
 $kind = [string](Get-Prop $cur 'source')
-$was = 'none'
 if ($null -eq $cur) { $was = 'none' }
-elseif ($kind -eq 'directory') { $was = 'folder' }
+elseif ($kind -eq 'directory' -and (Test-HandsUpFolder ([string](Get-Prop $cur 'path')))) { $was = 'folder' }
 elseif ($kind -eq 'github' -and [string](Get-Prop $cur 'repo') -eq $repo) { $was = 'github' }
-else {
-    Say 'OTHER SOURCE: the "ross" plugin marketplace on this computer points somewhere HandsUp does not recognise. Nothing was changed; tell Riaan.'
-    exit 2
-}
+else { Refuse 2 $other }
 
 # 4. Already done? Then write nothing.
-$entry = Get-Prop $ekm 'ross'
-$envBlock = Get-Prop $s 'env'
-if ($was -eq 'github' -and (Get-Prop $entry 'autoUpdate') -eq $true -and [string](Get-Prop $envBlock 'FORCE_AUTOUPDATE_PLUGINS') -eq '1' -and $null -eq (Get-Prop (Get-Prop $entry 'source') 'ref')) {
+if ($was -eq 'github' -and (Get-Prop $entry 'autoUpdate') -eq $true -and [string](Get-Prop $envBlock 'FORCE_AUTOUPDATE_PLUGINS') -eq '1' -and -not (Has-Prop $cur 'ref')) {
     Say 'AUTO-UPDATE ON'
     Say 'Already on: nothing needed changing.'
     exit 0
 }
 
 # 5. Change only the two values. (A "ref" pin on the GitHub source is dropped: it would stop updates.)
-if ($null -eq $ekm) { $ekm = New-Object pscustomobject; $s | Add-Member -NotePropertyName 'extraKnownMarketplaces' -NotePropertyValue $ekm }
+$before = if ($exists) { $text | ConvertFrom-Json } else { New-Object pscustomobject }
+if ($null -eq $ekm) { $ekm = New-Object pscustomobject; $s | Add-Member -NotePropertyName 'extraKnownMarketplaces' -NotePropertyValue $ekm -Force }
 $new = [pscustomobject][ordered]@{ source = [pscustomobject][ordered]@{ source = 'github'; repo = $repo }; autoUpdate = $true }
 $ekm | Add-Member -NotePropertyName 'ross' -NotePropertyValue $new -Force
-if ($null -eq $envBlock) { $envBlock = New-Object pscustomobject; $s | Add-Member -NotePropertyName 'env' -NotePropertyValue $envBlock }
+if ($null -eq $envBlock) { $envBlock = New-Object pscustomobject; $s | Add-Member -NotePropertyName 'env' -NotePropertyValue $envBlock -Force }
 $envBlock | Add-Member -NotePropertyName 'FORCE_AUTOUPDATE_PLUGINS' -NotePropertyValue '1' -Force
+try { $json = $s | ConvertTo-Json -Depth 100 } catch { Refuse 1 "WRITE FAILED: the new settings could not be prepared ($($_.Exception.Message)). Nothing was changed." }
 
-# 6. Back up, write (UTF-8, no BOM), read back and check; on any doubt put the backup back.
-$hadFile = [IO.File]::Exists($file)
+# Everything except the two values must come back exactly as it was parsed (compared as canonical JSON).
+function Get-Rest($o) {
+    $c = ($o | ConvertTo-Json -Depth 100 -Compress) | ConvertFrom-Json
+    if (Is-Obj (Get-Prop $c 'extraKnownMarketplaces')) { $c.extraKnownMarketplaces.PSObject.Properties.Remove('ross') }
+    if (Is-Obj (Get-Prop $c 'env')) { $c.env.PSObject.Properties.Remove('FORCE_AUTOUPDATE_PLUGINS') }
+    foreach ($blk in 'extraKnownMarketplaces', 'env') {
+        if ((Has-Prop $c $blk) -and ($null -eq (Get-Prop $c $blk) -or @((Get-Prop $c $blk).PSObject.Properties).Count -eq 0)) { $c.PSObject.Properties.Remove($blk) }
+    }
+    return ($c | ConvertTo-Json -Depth 100 -Compress)
+}
+try { $same = ((Get-Rest $before) -ceq (Get-Rest ($json | ConvertFrom-Json))) } catch { $same = $false }
+if (-not $same) { Refuse 1 'WRITE FAILED: rewriting settings.json would have changed other settings. Nothing was changed; tell Riaan.' }
+
+# 6. Back up (a failed backup stops here, before anything is written), write (UTF-8, no BOM), read back.
+if ($exists) {
+    try { [IO.File]::Copy($file, $bak, $true) } catch { Refuse 1 "WRITE FAILED: the backup copy could not be made ($($_.Exception.Message)). Nothing was changed." }
+    if ([IO.File]::ReadAllText($bak) -cne $text) { Refuse 1 'WRITE FAILED: the backup copy does not match settings.json. Nothing was changed.' }
+}
 try {
-    if ($hadFile) { [IO.File]::Copy($file, $bak, $true) }
-    $json = $s | ConvertTo-Json -Depth 100
     [IO.File]::WriteAllText($file, $json, (New-Object Text.UTF8Encoding $false))
     $chk = [IO.File]::ReadAllText($file) | ConvertFrom-Json
     $e = $chk.extraKnownMarketplaces.ross
-    if ($e.source.source -ne 'github' -or $e.source.repo -ne $repo -or $e.autoUpdate -ne $true -or [string]$chk.env.FORCE_AUTOUPDATE_PLUGINS -ne '1') { throw 'read-back does not match' }
-    # Every top-level key that was there is still there.
-    if ($text.Trim()) {
-        foreach ($p in @(($text | ConvertFrom-Json).PSObject.Properties)) {
-            if (-not $chk.PSObject.Properties[$p.Name]) { throw "key $($p.Name) went missing" }
-        }
-    }
+    if ($e.source.source -ne 'github' -or $e.source.repo -ne $repo -or $e.autoUpdate -ne $true -or [string]$chk.env.FORCE_AUTOUPDATE_PLUGINS -ne '1') { throw 'the read-back does not match' }
+    if ((Get-Rest $before) -cne (Get-Rest $chk)) { throw 'other settings changed on disk' }
 } catch {
     $why = $_.Exception.Message
-    try { if ($hadFile) { [IO.File]::Copy($bak, $file, $true) } elseif ([IO.File]::Exists($file)) { [IO.File]::Delete($file) } } catch { }
-    Say "WRITE FAILED: $why. Your settings were put back as they were."
-    exit 1
+    # Put back what this run backed up (or remove the file this run created), then check that it worked.
+    $restored = $false
+    try {
+        if ($exists) { [IO.File]::Copy($bak, $file, $true); $restored = ([IO.File]::ReadAllText($file) -ceq $text) }
+        else { if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }; $restored = -not [IO.File]::Exists($file) }
+    } catch { $restored = $false }
+    if ($restored) { Refuse 1 "WRITE FAILED: $why. Your settings were put back as they were." }
+    Refuse 1 "RESTORE FAILED: $why, and putting the old settings back also failed. Claude's settings file may be damaged; the copy from before this run is settings.json.handsup-bak in the .claude folder. Do not run this again; tell Riaan."
 }
 
 Say 'AUTO-UPDATE ON'

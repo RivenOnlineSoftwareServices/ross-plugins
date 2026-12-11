@@ -25,7 +25,8 @@ $dir = Join-Path $Root '.claude'; $file = Join-Path $dir 'settings.json'; $bak =
 $known = Join-Path $dir 'plugins\known_marketplaces.json'
 $utf8 = New-Object Text.UTF8Encoding $false
 
-function Reset([string]$settings, [string]$knownJson = $null) {
+# Untyped on purpose: a [string] parameter turns $null into '' and would write an empty file for "no file".
+function Reset($settings, $knownJson = $null) {
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
     New-Item -ItemType Directory -Force (Join-Path $dir 'plugins') | Out-Null
     if ($null -ne $settings) { [IO.File]::WriteAllText($file, $settings, $utf8) }
@@ -67,13 +68,24 @@ $zip = @'
   "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "powershell -File \"C:\\x\\y.ps1\"", "timeout": 15 } ] } ] },
   "env": { "MY_VAR": "caf\u00e9 <b> & 'q'" },
   "cleanupPeriodDays": 30, "ratio": 1.5, "nothing": null, "flag": false,
+  "when": "2026-12-11T10:00:00Z", "msDate": "\\/Date(1700000000000)\\/", "big": 9007199254740993, "msDate2": "\/Date(1700000000000)\/",
+  "deep": { "a": { "b": { "c": { "d": { "e": [ [ 1 ], [ ], { "f": "g" } ] } } } } },
   "extraKnownMarketplaces": {
-    "ross": { "source": { "source": "directory", "path": "C:\\Users\\Bernard\\ross-plugins\\ross-plugins-main" } },
+    "ross": { "source": { "source": "directory", "path": "__ZIP__" } },
     "other": { "source": { "source": "github", "repo": "someone/else" }, "autoUpdate": false }
   },
   "enabledPlugins": { "handsup@ross": true }
 }
 '@
+# A real copy of this repository, as Bernard's unzipped folder is (the script checks the folder is HandsUp's).
+$zipDir = Join-Path $Root 'ross-plugins-main'
+New-Item -ItemType Directory -Force (Join-Path $zipDir '.claude-plugin'), (Join-Path $zipDir 'plugins\handsup\.claude-plugin') | Out-Null
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\..\..\.claude-plugin\marketplace.json') -Destination (Join-Path $zipDir '.claude-plugin\marketplace.json')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot '..\.claude-plugin\plugin.json') -Destination (Join-Path $zipDir 'plugins\handsup\.claude-plugin\plugin.json')
+$zip = $zip.Replace('__ZIP__', $zipDir.Replace('\', '\\'))
+# Another folder registered under the same name is NOT HandsUp's.
+$strange = Join-Path $Root 'strange'; New-Item -ItemType Directory -Force (Join-Path $strange '.claude-plugin') | Out-Null
+Set-Content (Join-Path $strange '.claude-plugin\marketplace.json') '{ "name": "ross", "plugins": [ { "name": "other", "source": "./x" } ] }'
 
 # 1. The zip install (a copied folder) is switched to GitHub with auto-update; everything else is kept.
 Reset $zip
@@ -99,6 +111,63 @@ Reset $zip
 $o = Run -GitInstalledNotOnPath
 Check 'Git just installed (not on this window''s PATH yet, but in Program Files\Git\cmd): goes ahead, exit 0' ($code -eq 0 -and $o -match 'AUTO-UPDATE ON' -and (Is-On ([IO.File]::ReadAllText($file))))
 
+# 3b. Codex r1: date-like strings, big numbers and deep nesting survive as text, not only as parsed values.
+Reset $zip
+$o = Run
+$raw = [IO.File]::ReadAllText($file)
+Check 'date-like strings, a 16-digit number and deep nesting come back unchanged in the file text' ($code -eq 0 -and $raw.Contains('2026-12-11T10:00:00Z') -and $raw.Contains('9007199254740993') -and $raw.Contains('Date(1700000000000)') -and (($raw | ConvertFrom-Json).deep.a.b.c.d.e.Count -eq 3))
+
+# 3c. Codex r1 P1: a backup that cannot be made stops the run before anything is written, and an old backup
+#     from an earlier run is never copied over the settings.
+Reset $zip
+New-Item -ItemType Directory -Force $bak | Out-Null   # a folder where the backup file should go: the copy fails
+$o = Run
+Check 'backup cannot be made: exit 1, WRITE FAILED, settings untouched' ($code -eq 1 -and $o -match 'WRITE FAILED: the backup copy could not be made' -and ([IO.File]::ReadAllText($file) -eq $zip))
+Reset $zip
+[IO.File]::WriteAllText($bak, '{ "stale": "backup from an earlier run" }')
+$o = Run
+Check 'an old backup is replaced by this run''s own copy, never restored over the settings' ($code -eq 0 -and ([IO.File]::ReadAllText($bak) -eq $zip) -and (Is-On ([IO.File]::ReadAllText($file))))
+
+# 3d. Codex r1 P1: the write fails and the restore fails too (settings.json is read-only): say so, never "put back".
+Reset $zip
+(Get-Item -LiteralPath $file).IsReadOnly = $true
+try { $o = Run } finally { (Get-Item -LiteralPath $file).IsReadOnly = $false }
+Check 'write and restore both fail: exit 1, RESTORE FAILED (not "put back"), backup holds the original' ($code -eq 1 -and $o -match 'RESTORE FAILED' -and $o -notmatch 'put back as they were' -and ([IO.File]::ReadAllText($bak) -eq $zip) -and ([IO.File]::ReadAllText($file) -eq $zip))
+
+# 3e. Codex r1 P1: a folder registered as "ross" that is not a copy of this repository is left alone.
+$strangeJson = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "directory", "path": "' + $strange.Replace('\', '\\') + '" } } } }'
+Reset $strangeJson
+$o = Run
+Check 'a folder named ross that is not HandsUp''s: exit 2, OTHER SOURCE, file unchanged' ($code -eq 2 -and $o -match 'OTHER SOURCE' -and ([IO.File]::ReadAllText($file) -eq $strangeJson))
+$gone = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "directory", "path": "C:\\no\\such\\folder" } } } }'
+Reset $gone
+$o = Run
+Check 'a folder source that no longer exists: exit 2, OTHER SOURCE, file unchanged' ($code -eq 2 -and $o -match 'OTHER SOURCE' -and ([IO.File]::ReadAllText($file) -eq $gone))
+
+# 3f. Codex r1 P1: a present but malformed "ross" entry is refused, never treated as absent.
+foreach ($bad in @('{ "extraKnownMarketplaces": { "ross": { "source": null, "custom": "keep" } } }', '{ "extraKnownMarketplaces": { "ross": { "custom": "keep" } } }', '{ "extraKnownMarketplaces": { "ross": "github" } }', '{ "extraKnownMarketplaces": { "ross": null } }')) {
+    Reset $bad '{ "ross": { "source": { "source": "github", "repo": "RivenOnlineSoftwareServices/ross-plugins" } } }'
+    $o = Run
+    Check "malformed ross entry $bad : exit 2, OTHER SOURCE, file unchanged" ($code -eq 2 -and $o -match 'OTHER SOURCE' -and ([IO.File]::ReadAllText($file) -eq $bad))
+}
+
+# 3g. Codex r1 P2: an existing empty file is not "no settings"; null blocks are absent; other shapes are refused.
+foreach ($empty in @('', '   ')) {
+    Reset $empty
+    $o = Run
+    Check "settings.json that exists but is '$empty': exit 1, CANNOT READ, file unchanged" ($code -eq 1 -and $o -match 'CANNOT READ' -and ([IO.File]::ReadAllText($file) -eq $empty))
+}
+$nulls = '{ "model": "opus", "extraKnownMarketplaces": null, "env": null }'
+Reset $nulls
+$o = Run
+$after = [IO.File]::ReadAllText($file)
+Check 'extraKnownMarketplaces and env set to null: treated as absent, auto-update on, model kept' ($code -eq 0 -and (Is-On $after) -and (($after | ConvertFrom-Json).model -eq 'opus'))
+foreach ($odd in @('{ "env": "x" }', '{ "env": [1] }', '{ "extraKnownMarketplaces": 5 }', '{ "extraKnownMarketplaces": [] }')) {
+    Reset $odd
+    $o = Run
+    Check "block of the wrong shape $odd : exit 1, CANNOT READ, file unchanged" ($code -eq 1 -and $o -match 'CANNOT READ' -and ([IO.File]::ReadAllText($file) -eq $odd))
+}
+
 # 4. An unknown "ross" source is left alone.
 $otherRepo = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "github", "repo": "evil/ross-plugins" } } } }'
 Reset $otherRepo
@@ -123,6 +192,7 @@ Check 'settings.json that is not an object: exit 1, CANNOT READ, file unchanged'
 
 # 6. No settings.json at all, marketplace added the older way (recorded only in known_marketplaces.json).
 Reset $null '{ "ross": { "source": { "source": "github", "repo": "RivenOnlineSoftwareServices/ross-plugins" }, "installLocation": "x" } }'
+Check 'fixture: there really is no settings.json before this run' (-not (Test-Path -LiteralPath $file))
 $o = Run
 Check 'no settings.json, GitHub install: file created with auto-update on, exit 0' ($code -eq 0 -and (Test-Path -LiteralPath $file) -and (Is-On ([IO.File]::ReadAllText($file))) -and $o -match 'Automatic updates are on')
 Reset $null
@@ -150,11 +220,11 @@ if ($baseText) {
     $base = [version](($baseText | ConvertFrom-Json).version)
     if (@($changed | Where-Object { $_ }).Count) { Check "plugin changed since origin/main, so its version went up ($base -> $here)" ($here -gt $base) }
     else { Check "nothing changed since origin/main, version equals it ($here)" ($here -eq $base) }
-} else { 'SKIP version rule: no git or no origin/main here' }
+} else { Check 'release rule: the base version on origin/main could be read (git and origin/main are required)' $false }
 
 # 9. Texts: bridgeSend (0.3.8, Riaan 2026-12-11 "Settings should decide. but auto by default") and auto-update.
 $texts = @(Get-ChildItem -LiteralPath (Join-Path $plugin 'skills'), (Join-Path $plugin 'templates'), (Join-Path $plugin 'scripts') -Recurse -File -Include *.md, *.ps1)
-$old = @($texts | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8) -match "(?s)unless (the person|<name>) approves the exact text in the Bridge's own prompt|send nothing from them unless the person approves" } | ForEach-Object { $_.Name })
+$old = @($texts | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8) -match "(?s)unless (the person|<name>) approves the exact text in the Bridge's own prompt|send nothing from them unless the person approves|nothing in it is sent without their yes|whose exact text <name> has approved in the Bridge's own prompt" } | ForEach-Object { $_.Name })
 Check "no text still says every Bridge message needs approval in the Bridge's prompt ($($old -join ', '))" ($old.Count -eq 0)
 $setup = Get-Content -LiteralPath (Join-Path $plugin 'skills\setup\SKILL.md') -Raw -Encoding UTF8
 $settingsSkill = Get-Content -LiteralPath (Join-Path $plugin 'skills\settings\SKILL.md') -Raw -Encoding UTF8
@@ -165,6 +235,17 @@ Check 'settings skill lists bridgeSend with default auto and keeps the never-sen
 Check 'setup turns on auto-update only after a pop-up yes, through the fixed command' ($setup -match '## 6\. Keep HandsUp up to date' -and $setup -match 'Keep HandsUp up to date by itself\? \(Recommended\)' -and $setup -match '\*\*auto-update\*\*\r?\n`powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ')
 . (Join-Path $plugin 'scripts\launcher.ps1')
 Check 'the auto-update command in setup is exactly the launcher for auto-update' ($setup.Contains('`' + (Get-HandsUpLauncher 'auto-update') + '`'))
+# Codex r1: every Bridge send path names the whole never-send list, keys and tokens included.
+$startSkill = Get-Content -LiteralPath (Join-Path $plugin 'skills\start\SKILL.md') -Raw -Encoding UTF8
+$brief = Get-Content -LiteralPath (Join-Path $plugin 'scripts\session-brief.ps1') -Raw -Encoding UTF8
+$readme = Get-Content -LiteralPath (Join-Path $repoRoot 'README.md') -Raw -Encoding UTF8
+foreach ($pair in @(@('setup CLAUDE.md block', $setup), @('setup Bridge question', ($setup -split 'only when there is a channel')[1]), @('settings skill', $settingsSkill), @('start step 5', $startSkill), @('session-brief', $brief), @('README', $readme))) {
+    $t = [string]$pair[1]
+    Check "never-send list is complete in $($pair[0]) (personal details, ID, bank, passwords, codes, keys, tokens)" ($t -match 'personal details' -and $t -match 'ID n' -and $t -match 'bank' -and $t -match 'passwords' -and $t -match 'codes' -and $t -match 'keys' -and $t -match 'tokens')
+}
+Check 'start step 2 points outbox sending at step 5 (no blanket "without their yes")' ($startSkill -match 'nothing in it is sent unless they pick it in step 5')
+Check 'setup handles RESTORE FAILED: do not run again, tell Riaan' ($setup -match '`RESTORE FAILED`: .*Do not run the command again')
+Check 'library-chat working rules exempt Bridge messages from the general no-send rule' ($brief -match 'except ROSS Bridge messages, which follow the Bridge rule below')
 $runPs1 = Get-Content -LiteralPath (Join-Path $plugin 'scripts\run.ps1') -Raw
 Check 'run.ps1 knows the auto-update script name' ($runPs1 -match "'auto-update'")
 

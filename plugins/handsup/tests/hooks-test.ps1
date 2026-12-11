@@ -931,6 +931,12 @@ Check 'older CLAUDE.md block (no bridgeSend) with a channel: the briefing carrie
 Set-Content $cmPath @('<!-- handsup:begin -->', '- ROSS Bridge messages follow `bridgeSend` in handsup.json', '<!-- handsup:end -->') -Encoding UTF8
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
 Check 'a 0.3.8 CLAUDE.md block (names bridgeSend): no older-setup line' ($r.Out -notmatch 'written by an older HandsUp setup')
+Set-Content $cmPath @('<!-- handsup:begin -->', '- bridgeSend', '<!-- handsup:end -->', '<!-- handsup:begin -->') -Encoding UTF8
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
+Check 'broken markers (two begins) with a channel: the current Bridge rule is carried' ($r.Out -match 'written by an older HandsUp setup \(or its HandsUp block is missing or damaged\)' -and $r.Out -match 'send setting is auto')
+Remove-Item -LiteralPath $cmPath
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
+Check 'no CLAUDE.md at all with a channel: the current Bridge rule is carried' ($r.Out -match 'block is missing or damaged' -and $r.Out -match 'never send residents')
 $c2.bridgeChannel = $null; ($c2 | ConvertTo-Json -Depth 6) | Set-Content $cfgPath -Encoding UTF8
 Set-Content $cmPath @('<!-- handsup:begin -->', '- old', '<!-- handsup:end -->') -Encoding UTF8
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)

@@ -16,7 +16,7 @@ Ask in one pop-up (skip what is already in an existing `handsup.json`):
 - their name and role (for example "Estate Manager"),
 - the scheme's short name (for example "OAK" for Oakwood Estate) and full name,
 - their ROSS Bridge channel name, if Riaan gave them one (for example `oak`): 1 to 40 lower-case letters, digits or dashes; if what they give is not, ask again. Offer "None yet" (stored as `null`). On a run where the stored channel is `null`, ask again.
-- only when there is a channel and the existing `handsup.json` `settings` has no `bridgeSend`: how Claude sends ROSS Bridge messages. Options: "Send questions, updates and answers by themselves (Recommended)" (stored as `"auto"`) and "Ask me before every message" (stored as `"ask"`). Say in the question that letters, documents, links, anything that commits them or reports a decision, and anything private still need their yes, and that /handsup:settings changes it later.
+- only when there is a channel and the existing `handsup.json` `settings` has no `bridgeSend`: how Claude sends ROSS Bridge messages. Options: "Send questions, updates and answers by themselves (Recommended)" (stored as `"auto"`) and "Ask me before every message" (stored as `"ask"`). Say in the question that documents, links and anything that commits them or reports a decision still wait for their yes; that residents' personal details, ID numbers, bank details, passwords, codes, keys and tokens are never sent, even with a yes; and that /handsup:settings changes it later.
 
 ## 2. Find the scheme's synced SharePoint library
 Suggest candidates:
@@ -104,6 +104,7 @@ On yes, run the fixed `auto-update` command (under Fixed commands) (a LAUNCH ERR
 - `AUTO-UPDATE ON`: give its second line in plain words. If it says to quit and open Claude again, tell them to do that once after setup (right-click the Claude icon by the clock > **Quit**, then open Claude again). Updates arrive by themselves from then on, within about ten minutes of opening Claude, and show from the next chat.
 - `GIT MISSING`: automatic updates need Git for Windows. Ask in a pop-up whether to install it now ("Install Git (Recommended)" or "Not now"). On yes run exactly `winget install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements` and tell them to click **Yes** if Windows asks. If it worked, run the `auto-update` command again. If winget is missing or the install fails, give its exact message and tell them to send it to Riaan.
 - `OTHER SOURCE`, `CANNOT READ` or `WRITE FAILED`: nothing was changed (or it was put back). Give the exact line and tell them to send it to Riaan.
+- `RESTORE FAILED`: Claude's settings file may be damaged. Do not run the command again (that would replace the backup), do not edit the file yourself, give the exact line and tell them to send it to Riaan now.
 
 ## 7. Finish
 Tell them in four short lines:
