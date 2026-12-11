@@ -1,0 +1,145 @@
+# Tests for scripts\auto-update.ps1 (HandsUp 0.3.8) and the release version rule.
+# Runs the script with USERPROFILE pointed at a scratch folder, so the real settings.json is never touched.
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tests\autoupdate-test.ps1 -Root <scratch folder>
+param([Parameter(Mandatory = $true)][string]$Root)
+$ErrorActionPreference = 'Stop'
+$fail = 0
+function Check($name, $cond) { if ($cond) { "PASS $name" } else { "FAIL $name"; $script:fail++ } }
+
+# Same scratch guard as the other suites: only a missing, empty or marked folder is wiped.
+$rootMarker = '.handsup-test-scratch'
+if (-not $Root -or $Root -notmatch '^([A-Za-z]:[\\/]|\\\\)') { 'REFUSED: -Root must be a full path to a scratch folder.'; exit 2 }
+try { $Root = [IO.Path]::GetFullPath($Root) } catch { 'REFUSED: -Root is not a valid path.'; exit 2 }
+if ($Root.TrimEnd('\') -eq [IO.Path]::GetPathRoot($Root).TrimEnd('\')) { 'REFUSED: -Root is a drive root or share root.'; exit 2 }
+$Root = $Root.TrimEnd('\')
+if ((Test-Path -LiteralPath $Root) -and (@(Get-ChildItem -LiteralPath $Root -Force).Count -gt 0) -and -not (Test-Path -LiteralPath (Join-Path $Root $rootMarker))) {
+    "REFUSED: $Root is not empty and is not a HandsUp test scratch folder; nothing was deleted."; exit 2
+}
+if (Test-Path -LiteralPath $Root) { Remove-Item -LiteralPath $Root -Recurse -Force }
+New-Item -ItemType Directory -Force $Root | Out-Null
+Set-Content -LiteralPath (Join-Path $Root $rootMarker) 'HandsUp auto-update tests: this folder is wiped on every run.'
+
+$script = Join-Path $PSScriptRoot '..\scripts\auto-update.ps1'
+$realProfile = $env:USERPROFILE; $realPath = $env:Path
+$dir = Join-Path $Root '.claude'; $file = Join-Path $dir 'settings.json'; $bak = Join-Path $dir 'settings.json.handsup-bak'
+$known = Join-Path $dir 'plugins\known_marketplaces.json'
+$utf8 = New-Object Text.UTF8Encoding $false
+
+function Reset([string]$settings, [string]$knownJson = $null) {
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+    New-Item -ItemType Directory -Force (Join-Path $dir 'plugins') | Out-Null
+    if ($null -ne $settings) { [IO.File]::WriteAllText($file, $settings, $utf8) }
+    if ($knownJson) { [IO.File]::WriteAllText($known, $knownJson, $utf8) }
+}
+function Run([switch]$NoGit) {
+    $env:USERPROFILE = $Root
+    if ($NoGit) { $env:Path = (($realPath -split ';') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'git.exe')) -and -not (Test-Path -LiteralPath (Join-Path $_ 'git.cmd')) }) -join ';' }
+    try { $o = powershell -NoProfile -ExecutionPolicy Bypass -File $script 2>&1 | Out-String; $script:code = $LASTEXITCODE }
+    finally { $env:USERPROFILE = $realProfile; $env:Path = $realPath }
+    return $o
+}
+function Canon($o) { return ($o | ConvertTo-Json -Depth 100 -Compress) }
+# The settings with the two expected changes taken out again, for comparing everything else.
+function Without-Changes([string]$json) {
+    $o = $json | ConvertFrom-Json
+    if ($o.PSObject.Properties['extraKnownMarketplaces']) { $o.extraKnownMarketplaces.PSObject.Properties.Remove('ross'); if (-not @($o.extraKnownMarketplaces.PSObject.Properties).Count) { $o.PSObject.Properties.Remove('extraKnownMarketplaces') } }
+    if ($o.PSObject.Properties['env']) { $o.env.PSObject.Properties.Remove('FORCE_AUTOUPDATE_PLUGINS'); if (-not @($o.env.PSObject.Properties).Count) { $o.PSObject.Properties.Remove('env') } }
+    return (Canon $o)
+}
+function Is-On([string]$json) {
+    $o = $json | ConvertFrom-Json; $e = $o.extraKnownMarketplaces.ross
+    return ($e.source.source -eq 'github' -and $e.source.repo -eq 'RivenOnlineSoftwareServices/ross-plugins' -and $e.autoUpdate -eq $true -and -not $e.source.PSObject.Properties['ref'] -and $o.env.FORCE_AUTOUPDATE_PLUGINS -eq '1')
+}
+
+# A settings file shaped like a real one: hooks with Windows paths, unicode, empty and one-item arrays, numbers, nulls.
+$zip = @'
+{
+  "model": "opus",
+  "permissions": { "allow": ["Bash(git status)"], "deny": [], "additionalDirectories": ["C:\\Users\\Bernard\\Documents"] },
+  "hooks": { "Stop": [ { "hooks": [ { "type": "command", "command": "powershell -File \"C:\\x\\y.ps1\"", "timeout": 15 } ] } ] },
+  "env": { "MY_VAR": "caf\u00e9 <b> & 'q'" },
+  "cleanupPeriodDays": 30, "ratio": 1.5, "nothing": null, "flag": false,
+  "extraKnownMarketplaces": {
+    "ross": { "source": { "source": "directory", "path": "C:\\Users\\Bernard\\ross-plugins\\ross-plugins-main" } },
+    "other": { "source": { "source": "github", "repo": "someone/else" }, "autoUpdate": false }
+  },
+  "enabledPlugins": { "handsup@ross": true }
+}
+'@
+
+# 1. The zip install (a copied folder) is switched to GitHub with auto-update; everything else is kept.
+Reset $zip
+$o = Run
+$after = [IO.File]::ReadAllText($file)
+Check 'zip install: exit 0, AUTO-UPDATE ON, says it switched and to restart Claude' ($code -eq 0 -and $o -match 'AUTO-UPDATE ON' -and $o -match 'Switched HandsUp from a copied folder' -and $o -match 'quit and opened again')
+Check 'zip install: ross is GitHub with autoUpdate true and FORCE_AUTOUPDATE_PLUGINS is 1' (Is-On $after)
+Check 'zip install: every other setting is unchanged (hooks, arrays, unicode, numbers, null, other marketplace, env var)' ((Without-Changes $after) -eq (Without-Changes $zip))
+Check 'zip install: the other marketplace keeps autoUpdate false' ((($after | ConvertFrom-Json).extraKnownMarketplaces.other.autoUpdate) -eq $false)
+Check 'zip install: a backup of the old file exists and equals it' ((Test-Path -LiteralPath $bak) -and ([IO.File]::ReadAllText($bak) -eq $zip))
+Check 'zip install: the file has no byte-order mark' ([IO.File]::ReadAllBytes($file)[0] -ne 0xEF)
+
+# 2. Running it again changes nothing.
+$before = [IO.File]::ReadAllBytes($file)
+$o = Run
+Check 'second run: exit 0, says already on, file bytes unchanged' ($code -eq 0 -and $o -match 'Already on' -and ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -eq [Convert]::ToBase64String($before)))
+
+# 3. No Git: refuse and change nothing.
+Reset $zip
+$o = Run -NoGit
+Check 'no Git: exit 2, GIT MISSING, file unchanged, no backup' ($code -eq 2 -and $o -match 'GIT MISSING' -and ([IO.File]::ReadAllText($file) -eq $zip) -and -not (Test-Path -LiteralPath $bak))
+
+# 4. An unknown "ross" source is left alone.
+$otherRepo = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "github", "repo": "evil/ross-plugins" } } } }'
+Reset $otherRepo
+$o = Run
+Check 'other repository under the name ross: exit 2, OTHER SOURCE, file unchanged' ($code -eq 2 -and $o -match 'OTHER SOURCE' -and ([IO.File]::ReadAllText($file) -eq $otherRepo))
+$gitUrl = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "git", "url": "https://example.com/x.git" } } } }'
+Reset $gitUrl
+$o = Run
+Check 'a git URL source under the name ross: exit 2, OTHER SOURCE, file unchanged' ($code -eq 2 -and $o -match 'OTHER SOURCE' -and ([IO.File]::ReadAllText($file) -eq $gitUrl))
+Reset '{}' '{ "ross": { "source": { "source": "url", "url": "https://example.com/m.json" } } }'
+$o = Run
+Check 'no settings entry, but the installed record is another source: exit 2, OTHER SOURCE' ($code -eq 2 -and $o -match 'OTHER SOURCE' -and ([IO.File]::ReadAllText($file) -eq '{}'))
+
+# 5. Invalid JSON is never overwritten.
+$broken = '{ "model": "opus", '
+Reset $broken
+$o = Run
+Check 'invalid settings.json: exit 1, CANNOT READ, file unchanged' ($code -eq 1 -and $o -match 'CANNOT READ' -and ([IO.File]::ReadAllText($file) -eq $broken))
+Reset '[1,2]'
+$o = Run
+Check 'settings.json that is not an object: exit 1, CANNOT READ, file unchanged' ($code -eq 1 -and $o -match 'CANNOT READ' -and ([IO.File]::ReadAllText($file) -eq '[1,2]'))
+
+# 6. No settings.json at all, marketplace added the older way (recorded only in known_marketplaces.json).
+Reset $null '{ "ross": { "source": { "source": "github", "repo": "RivenOnlineSoftwareServices/ross-plugins" }, "installLocation": "x" } }'
+$o = Run
+Check 'no settings.json, GitHub install: file created with auto-update on, exit 0' ($code -eq 0 -and (Test-Path -LiteralPath $file) -and (Is-On ([IO.File]::ReadAllText($file))) -and $o -match 'Automatic updates are on')
+Reset $null
+$o = Run
+Check 'no settings.json and no marketplace record: file created with auto-update on, exit 0' ($code -eq 0 -and (Is-On ([IO.File]::ReadAllText($file))) -and $o -match 'Automatic updates from GitHub are on')
+
+# 7. A GitHub entry pinned to a branch loses the pin (a pin stops updates); FORCE "0" becomes "1"; other env kept.
+$pinned = '{ "env": { "FORCE_AUTOUPDATE_PLUGINS": "0", "KEEP": "me" }, "extraKnownMarketplaces": { "ross": { "source": { "source": "github", "repo": "RivenOnlineSoftwareServices/ross-plugins", "ref": "old-branch" }, "autoUpdate": false } } }'
+Reset $pinned
+$o = Run
+$after = [IO.File]::ReadAllText($file)
+Check 'pinned GitHub entry: ref dropped, autoUpdate true, FORCE 1, KEEP kept' ($code -eq 0 -and (Is-On $after) -and (($after | ConvertFrom-Json).env.KEEP -eq 'me'))
+
+# 8. Release rule: the plugin version must go up whenever anything under plugins\handsup changed from origin/main,
+#    or installed copies with auto-update on never notice the release.
+$plugin = Join-Path $PSScriptRoot '..'
+$repoRoot = (Resolve-Path (Join-Path $plugin '..\..')).Path
+$here = [version]((Get-Content -LiteralPath (Join-Path $plugin '.claude-plugin\plugin.json') -Raw | ConvertFrom-Json).version)
+$baseText = $null
+if (Get-Command git -ErrorAction SilentlyContinue) {
+    $baseText = (& git -C $repoRoot show 'origin/main:plugins/handsup/.claude-plugin/plugin.json' 2>$null) -join "`n"
+    $changed = @(& git -C $repoRoot diff --name-only origin/main -- plugins/handsup 2>$null) + @(& git -C $repoRoot ls-files --others --exclude-standard -- plugins/handsup 2>$null)
+}
+if ($baseText) {
+    $base = [version](($baseText | ConvertFrom-Json).version)
+    if (@($changed | Where-Object { $_ }).Count) { Check "plugin changed since origin/main, so its version went up ($base -> $here)" ($here -gt $base) }
+    else { Check "nothing changed since origin/main, version equals it ($here)" ($here -eq $base) }
+} else { 'SKIP version rule: no git or no origin/main here' }
+
+"FAILURES: $fail"
+exit $fail

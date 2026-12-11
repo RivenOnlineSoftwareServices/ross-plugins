@@ -10,7 +10,7 @@ param([string]$Name)
 $ErrorActionPreference = 'Stop'
 function Stop-Launch([int]$code, [string]$msg) { [Console]::Out.WriteLine("LAUNCH ERROR: $msg"); exit $code }
 
-$known = @('library-map', 'changed-files', 'docx-to-text', 'new-letter', 'xlsx-lookup')
+$known = @('library-map', 'changed-files', 'docx-to-text', 'new-letter', 'xlsx-lookup', 'auto-update')
 if ($known -cnotcontains $Name) { Stop-Launch 94 'unknown script name' }
 $up = $env:USERPROFILE
 if ([string]::IsNullOrWhiteSpace($up)) { Stop-Launch 91 'USERPROFILE is not set' }
