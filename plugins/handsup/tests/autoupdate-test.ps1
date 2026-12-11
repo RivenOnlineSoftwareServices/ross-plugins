@@ -21,7 +21,10 @@ Set-Content -LiteralPath (Join-Path $Root $rootMarker) 'HandsUp auto-update test
 
 $script = Join-Path $PSScriptRoot '..\scripts\auto-update.ps1'
 $realProfile = $env:USERPROFILE; $realPath = $env:Path
-$dir = Join-Path $Root '.claude'; $file = Join-Path $dir 'settings.json'; $bak = Join-Path $dir 'settings.json.handsup-bak'
+$dir = Join-Path $Root '.claude'; $file = Join-Path $dir 'settings.json'; $bak = $null
+# Each run makes its own backup, settings.json.handsup-bak-<date>-<id> (Codex r7). The newest, or a path that does not exist.
+function Get-Bak { $b = @(Get-ChildItem -LiteralPath $dir -Force -Filter 'settings.json.handsup-bak-*' -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne $staleName } | Sort-Object LastWriteTimeUtc); if ($b.Count) { return $b[-1].FullName } return (Join-Path $dir 'no-backup') }
+$staleName = 'settings.json.handsup-bak-20200101-000000-aaaaaaaa'
 $known = Join-Path $dir 'plugins\known_marketplaces.json'
 $utf8 = New-Object Text.UTF8Encoding $false
 
@@ -106,7 +109,7 @@ Check 'zip install: exit 0, AUTO-UPDATE ON, says it switched and to restart Clau
 Check 'zip install: ross is GitHub with autoUpdate true and FORCE_AUTOUPDATE_PLUGINS is 1' (Is-On $after)
 Check 'zip install: every other setting is unchanged (hooks, arrays, unicode, numbers, null, other marketplace, env var)' ((Without-Changes $after) -eq (Without-Changes $zip))
 Check 'zip install: the other marketplace keeps autoUpdate false' ((($after | ConvertFrom-Json).extraKnownMarketplaces.other.autoUpdate) -eq $false)
-Check 'zip install: a backup of the old file exists and equals it' ((Test-Path -LiteralPath $bak) -and ([IO.File]::ReadAllText($bak) -eq $zip))
+Check 'zip install: a backup of the old file exists and equals it' ((Test-Path -LiteralPath (Get-Bak)) -and ([IO.File]::ReadAllText((Get-Bak)) -eq $zip))
 Check 'zip install: the file has no byte-order mark' ([IO.File]::ReadAllBytes($file)[0] -ne 0xEF)
 
 # 2. Running it again changes nothing.
@@ -117,7 +120,7 @@ Check 'second run: exit 0, says already on, file bytes unchanged' ($code -eq 0 -
 # 3. No Git: refuse and change nothing.
 Reset $zip
 $o = Run -NoGit
-Check 'no Git: exit 2, GIT MISSING, file unchanged, no backup' ($code -eq 2 -and $o -match 'GIT MISSING' -and ([IO.File]::ReadAllText($file) -eq $zip) -and -not (Test-Path -LiteralPath $bak))
+Check 'no Git: exit 2, GIT MISSING, file unchanged, no backup' ($code -eq 2 -and $o -match 'GIT MISSING' -and ([IO.File]::ReadAllText($file) -eq $zip) -and -not (Test-Path -LiteralPath (Get-Bak)))
 Reset $zip
 $o = Run -GitInstalledNotOnPath
 Check 'Git just installed (not on this window''s PATH yet, but in Program Files\Git\cmd): goes ahead, exit 0' ($code -eq 0 -and $o -match 'AUTO-UPDATE ON' -and (Is-On ([IO.File]::ReadAllText($file))))
@@ -131,13 +134,21 @@ Check 'date-like strings, a 16-digit number and deep nesting come back unchanged
 # 3c. Codex r1 P1: a backup that cannot be made stops the run before anything is written, and an old backup
 #     from an earlier run is never copied over the settings.
 Reset $zip
-New-Item -ItemType Directory -Force $bak | Out-Null   # a folder where the backup file should go: the copy fails
-$o = Run
+$o = Run -With (New-SeamCopy 'before-backup' "`$bak = Join-Path `$dir 'no-such-folder\x'")
 Check 'backup cannot be made: exit 1, WRITE FAILED, settings untouched' ($code -eq 1 -and $o -match 'WRITE FAILED: the backup copy could not be made' -and ([IO.File]::ReadAllText($file) -eq $zip))
 Reset $zip
-[IO.File]::WriteAllText($bak, '{ "stale": "backup from an earlier run" }')
+$stale = Join-Path $dir $staleName
+[IO.File]::WriteAllText($stale, '{ "stale": "backup from an earlier run" }')
 $o = Run
-Check 'an old backup is replaced by this run''s own copy, never restored over the settings' ($code -eq 0 -and ([IO.File]::ReadAllText($bak) -eq $zip) -and (Is-On ([IO.File]::ReadAllText($file))))
+Check 'an old backup is left alone and never restored; this run makes its own' ($code -eq 0 -and ([IO.File]::ReadAllText($stale) -eq '{ "stale": "backup from an earlier run" }') -and ([IO.File]::ReadAllText((Get-Bak)) -eq $zip) -and (Is-On ([IO.File]::ReadAllText($file))))
+# Codex r7: two runs never share a backup: each keeps its own original.
+Reset '{ "model": "first" }'
+$o1 = Run
+$b1 = Get-Bak
+[IO.File]::WriteAllText($file, '{ "model": "second" }')
+$o2 = Run
+$b2 = Get-Bak
+Check 'two runs make two different backups, each holding its own original' ($b1 -ne $b2 -and ([IO.File]::ReadAllText($b1) -eq '{ "model": "first" }') -and ([IO.File]::ReadAllText($b2) -eq '{ "model": "second" }'))
 
 # 3d. Codex r1 P1 / r3: the write fails and the restore fails too: say so, never "put back".
 Reset $zip
@@ -147,7 +158,7 @@ Reset $zip
 $t = [IO.File]::ReadAllText($script).Replace('# <test-seam:after-write>', "throw 'test: fails after the write'").Replace('# <test-seam:restore>', "throw 'test: restore fails'")
 $both = Join-Path $Root 'seam-both.ps1'; [IO.File]::WriteAllText($both, $t, (New-Object Text.UTF8Encoding $false))
 $o = Run -With $both
-Check 'write and restore both fail: exit 1, RESTORE FAILED (not "put back"), backup holds the original' ($code -eq 1 -and $o -match 'RESTORE FAILED' -and $o -notmatch 'put back as they were' -and ([IO.File]::ReadAllText($bak) -eq $zip))
+Check 'write and restore both fail: exit 1, RESTORE FAILED (not "put back"), backup holds the original' ($code -eq 1 -and $o -match 'RESTORE FAILED' -and $o -notmatch 'put back as they were' -and ([IO.File]::ReadAllText((Get-Bak)) -eq $zip) -and $o.Contains((Split-Path (Get-Bak) -Leaf)))
 # Codex r4: with no settings.json, it is never created in place: a temp file is written, checked, then moved in.
 function Get-Temps { return @(Get-ChildItem -LiteralPath $dir -Force -Filter 'settings.json.handsup-new-*') }
 Reset $null
@@ -253,8 +264,24 @@ if (-not $dates.Contains($bs + 'u00e9')) { throw 'fixture lost its backslashes' 
 Reset $dates
 $o = Run
 $now = [IO.File]::ReadAllText($file)
-$ok = if ($code -eq 0) { $p = $now | ConvertFrom-Json; ($now.Contains('2026-12-11T10:00:00+02:00') -and $p.esc -ceq ("a" + [char]0xe9 + "`n" + '"q"/')) } else { $now -eq $dates }
+$ok = if ($code -eq 0) { $p = $now | ConvertFrom-Json; ($now.Contains('2026-12-11T10:00:00+02:00') -and $p.esc -ceq ("a" + [char]0xe9 + "`n" + '"q"/')) } else { $code -eq 1 -and $o -match 'would have changed other settings' -and $now -eq $dates }
 Check "a date with an offset and escapes: kept exactly, or refused with the file unchanged (exit $code)" $ok
+# Codex r7: fields the script does not know, on the ross entry or its source, are refused, never dropped.
+foreach ($extra in @('"autoUpdate": false, "custom": 1', '"autoUpdate": false')) {
+    foreach ($srcExtra in @(', "branch": "x"', '')) {
+        if (-not $extra.Contains('custom') -and -not $srcExtra) { continue }
+        $j = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "github", "repo": "RivenOnlineSoftwareServices/ross-plugins"' + $srcExtra + ' }, ' + $extra + ' } } }'
+        Reset $j
+        $o = Run
+        Check "unknown field on the ross entry or its source ($extra$srcExtra): exit 2, OTHER SOURCE, unchanged" ($code -eq 2 -and $o -match 'OTHER SOURCE' -and ([IO.File]::ReadAllText($file) -eq $j))
+    }
+}
+# Codex r7: malformed UTF-8 is refused, never replaced and written back.
+Reset $null
+$badBytes = [byte[]](0x7B, 0x22, 0x6E, 0x22, 0x3A, 0x22, 0x61, 0xFF, 0x62, 0x22, 0x7D)   # {"n":"a<FF>b"}
+[IO.File]::WriteAllBytes($file, $badBytes)
+$o = Run
+Check 'malformed UTF-8 byte in a string: exit 1, CANNOT READ, bytes unchanged' ($code -eq 1 -and $o -match 'CANNOT READ' -and ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -eq [Convert]::ToBase64String($badBytes)))
 # Codex r6: "already on" needs the right TYPES: the number 1 is not the string "1", and 1 is not true.
 foreach ($pair in @(@('FORCE_AUTOUPDATE_PLUGINS as the number 1', '"autoUpdate": true', '1'), @('FORCE_AUTOUPDATE_PLUGINS as true', '"autoUpdate": true', 'true'), @('autoUpdate as the number 1', '"autoUpdate": 1', '"1"'))) {
     $j = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "github", "repo": "RivenOnlineSoftwareServices/ross-plugins" }, ' + $pair[1] + ' } }, "env": { "FORCE_AUTOUPDATE_PLUGINS": ' + $pair[2] + ' } }'

@@ -21,7 +21,8 @@
 #   exit 1 "WRITE FAILED"  - the rewrite would change other settings, the backup could not be made, or the
 #                            write/read-back failed and this run's own backup was put back (and checked).
 #   exit 1 "RESTORE FAILED" - the write failed AND putting the backup back failed: the file may be damaged;
-#                            settings.json.handsup-bak holds the copy from before this run.
+#                            settings.json.handsup-bak-<date>-<id> (named in the message) holds the copy from
+#                            before this run. Each run makes its own backup and never overwrites another (Codex r7).
 # Success prints "AUTO-UPDATE ON" and one line saying what changed, exit 0.
 
 $ErrorActionPreference = 'Stop'
@@ -30,7 +31,8 @@ function Say([string]$s) { [Console]::Out.WriteLine($s) }
 
 $dir = Join-Path $env:USERPROFILE '.claude'
 $file = Join-Path $dir 'settings.json'
-$bak = Join-Path $dir 'settings.json.handsup-bak'
+$bakName = 'settings.json.handsup-bak-' + (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + [guid]::NewGuid().ToString('N').Substring(0, 8)
+$bak = Join-Path $dir $bakName
 
 # 1. Git must be there: without it, a GitHub marketplace cannot be fetched and the switch would break the install.
 # A Git installed a moment ago is not on this window's PATH yet, so its usual install folders count too
@@ -54,10 +56,12 @@ function Has-Prop($o, [string]$n) { return ($null -ne $o -and $null -ne $o.PSObj
 function Is-Obj($o) { return ($null -ne $o -and $o -isnot [array] -and $o.GetType().FullName -eq 'System.Management.Automation.PSCustomObject') }
 function Refuse([int]$code, [string]$msg) { Say $msg; exit $code }
 
-# Bytes to text as ReadAllText does it (a byte-order mark is honoured; otherwise UTF-8).
+# Bytes to text: UTF-8, with or without its byte-order mark. Malformed UTF-8 (or any other encoding) throws instead
+# of being replaced silently, so the run refuses rather than writing back a changed character (Codex r7).
 function Get-Text([byte[]]$bytes) {
-    $sr = New-Object IO.StreamReader((New-Object IO.MemoryStream(, $bytes)), (New-Object Text.UTF8Encoding $false), $true)
-    try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+    $start = 0
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) { $start = 3 }
+    return (New-Object Text.UTF8Encoding($false, $true)).GetString($bytes, $start, $bytes.Length - $start)
 }
 # A strict JSON reader (RFC 8259: no comments, no trailing commas, no duplicate keys) that loses nothing: each
 # number is kept as the exact text it was written with and each string exactly. ConvertFrom-Json accepts more than
@@ -208,6 +212,10 @@ if (Has-Prop $ekm 'ross') {
     $entry = Get-Prop $ekm 'ross'
     if (-not (Is-Obj $entry) -or -not (Is-Obj (Get-Prop $entry 'source'))) { Refuse 2 $other }
     $cur = Get-Prop $entry 'source'
+    # Only fields this script knows are accepted; anything else in the entry or its source is not dropped silently
+    # by the rewrite: the run refuses instead (Codex r7).
+    foreach ($pn in $entry.PSObject.Properties.Name) { if ('source', 'autoUpdate' -notcontains $pn) { Refuse 2 $other } }
+    foreach ($pn in $cur.PSObject.Properties.Name) { if ('source', 'repo', 'ref', 'path' -notcontains $pn) { Refuse 2 $other } }
 } else {
     $entry = $null; $cur = $null
     $kf = Join-Path $dir 'plugins\known_marketplaces.json'
@@ -255,7 +263,9 @@ if (-not $same) { Refuse 1 'WRITE FAILED: rewriting settings.json would have cha
 function Get-B64($bytes) { if ($null -eq $bytes) { return '' } return [Convert]::ToBase64String([byte[]]$bytes) }
 if ($exists) {
     try {
-        [IO.File]::WriteAllBytes($bak, [byte[]]$origBytes)
+        # <test-seam:before-backup>
+        $bs = New-Object IO.FileStream($bak, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+        try { $bs.Write($origBytes, 0, $origBytes.Length); $bs.Flush($true) } finally { $bs.Dispose() }
         if ((Get-B64 ([IO.File]::ReadAllBytes($bak))) -cne (Get-B64 $origBytes)) { throw 'the backup copy does not match settings.json' }
     } catch { Refuse 1 "WRITE FAILED: the backup copy could not be made ($($_.Exception.Message)). Nothing was changed." }
 }
@@ -330,7 +340,7 @@ switch ($kindOut) {
     'CHANGED' { Refuse 1 'WRITE FAILED: settings.json changed while this ran. Nothing was changed; run this again.' }
     'NEWFAIL' { Refuse 1 "WRITE FAILED: the new settings.json could not be written ($why). Nothing was changed." }
     'RESTORED' { Refuse 1 "WRITE FAILED: $why. Your settings were put back as they were." }
-    default { Refuse 1 "RESTORE FAILED: $why, and putting the old settings back also failed. Claude's settings file may be damaged; the copy from before this run is settings.json.handsup-bak in the .claude folder. Do not run this again; tell Riaan." }
+    default { Refuse 1 "RESTORE FAILED: $why, and putting the old settings back also failed. Claude's settings file may be damaged; the copy from before this run is $bakName in the .claude folder. Do not run this again; tell Riaan." }
 }
 
 Say 'AUTO-UPDATE ON'
