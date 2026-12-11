@@ -31,11 +31,19 @@ function Reset([string]$settings, [string]$knownJson = $null) {
     if ($null -ne $settings) { [IO.File]::WriteAllText($file, $settings, $utf8) }
     if ($knownJson) { [IO.File]::WriteAllText($known, $knownJson, $utf8) }
 }
-function Run([switch]$NoGit) {
+$realPF = $env:ProgramFiles; $realLocal = $env:LOCALAPPDATA
+# -NoGit: Git is neither on PATH nor in its usual install folders (those point into the scratch folder).
+# -GitInstalledNotOnPath: as -NoGit, but a git.exe sits in the scratch "Program Files\Git\cmd" (just installed).
+function Run([switch]$NoGit, [switch]$GitInstalledNotOnPath) {
     $env:USERPROFILE = $Root
-    if ($NoGit) { $env:Path = (($realPath -split ';') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'git.exe')) -and -not (Test-Path -LiteralPath (Join-Path $_ 'git.cmd')) }) -join ';' }
+    if ($NoGit -or $GitInstalledNotOnPath) {
+        $env:Path = (($realPath -split ';') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'git.exe')) -and -not (Test-Path -LiteralPath (Join-Path $_ 'git.cmd')) }) -join ';'
+        $pf = Join-Path $Root 'pf'; $env:HANDSUP_TEST_GIT_DIR = Join-Path $pf 'Git\cmd'
+        if (Test-Path -LiteralPath $pf) { Remove-Item -LiteralPath $pf -Recurse -Force }
+        if ($GitInstalledNotOnPath) { New-Item -ItemType Directory -Force (Join-Path $pf 'Git\cmd') | Out-Null; Set-Content (Join-Path $pf 'Git\cmd\git.exe') 'x' }
+    }
     try { $o = powershell -NoProfile -ExecutionPolicy Bypass -File $script 2>&1 | Out-String; $script:code = $LASTEXITCODE }
-    finally { $env:USERPROFILE = $realProfile; $env:Path = $realPath }
+    finally { $env:USERPROFILE = $realProfile; $env:Path = $realPath; Remove-Item Env:HANDSUP_TEST_GIT_DIR -ErrorAction SilentlyContinue }
     return $o
 }
 function Canon($o) { return ($o | ConvertTo-Json -Depth 100 -Compress) }
@@ -87,6 +95,9 @@ Check 'second run: exit 0, says already on, file bytes unchanged' ($code -eq 0 -
 Reset $zip
 $o = Run -NoGit
 Check 'no Git: exit 2, GIT MISSING, file unchanged, no backup' ($code -eq 2 -and $o -match 'GIT MISSING' -and ([IO.File]::ReadAllText($file) -eq $zip) -and -not (Test-Path -LiteralPath $bak))
+Reset $zip
+$o = Run -GitInstalledNotOnPath
+Check 'Git just installed (not on this window''s PATH yet, but in Program Files\Git\cmd): goes ahead, exit 0' ($code -eq 0 -and $o -match 'AUTO-UPDATE ON' -and (Is-On ([IO.File]::ReadAllText($file))))
 
 # 4. An unknown "ross" source is left alone.
 $otherRepo = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "github", "repo": "evil/ross-plugins" } } } }'
@@ -140,6 +151,22 @@ if ($baseText) {
     if (@($changed | Where-Object { $_ }).Count) { Check "plugin changed since origin/main, so its version went up ($base -> $here)" ($here -gt $base) }
     else { Check "nothing changed since origin/main, version equals it ($here)" ($here -eq $base) }
 } else { 'SKIP version rule: no git or no origin/main here' }
+
+# 9. Texts: bridgeSend (0.3.8, Riaan 2026-12-11 "Settings should decide. but auto by default") and auto-update.
+$texts = @(Get-ChildItem -LiteralPath (Join-Path $plugin 'skills'), (Join-Path $plugin 'templates'), (Join-Path $plugin 'scripts') -Recurse -File -Include *.md, *.ps1)
+$old = @($texts | Where-Object { (Get-Content -LiteralPath $_.FullName -Raw -Encoding UTF8) -match "(?s)unless (the person|<name>) approves the exact text in the Bridge's own prompt|send nothing from them unless the person approves" } | ForEach-Object { $_.Name })
+Check "no text still says every Bridge message needs approval in the Bridge's prompt ($($old -join ', '))" ($old.Count -eq 0)
+$setup = Get-Content -LiteralPath (Join-Path $plugin 'skills\setup\SKILL.md') -Raw -Encoding UTF8
+$settingsSkill = Get-Content -LiteralPath (Join-Path $plugin 'skills\settings\SKILL.md') -Raw -Encoding UTF8
+Check 'setup asks once about Bridge sending, auto recommended first' ($setup -match 'has no `bridgeSend`' -and $setup -match '"Send questions, updates and answers by themselves \(Recommended\)" \(stored as `"auto"`\) and "Ask me before every message" \(stored as `"ask"`\)')
+Check 'setup keeps an existing settings block but adds a missing bridgeSend' ($setup -match 'except that a missing `bridgeSend` is added')
+Check 'setup CLAUDE.md block: auto by default, its exceptions, ask, and the never-send list' ($setup -match 'with `"auto"` \(also when it is missing or any other value\)' -and $setup -match 'commits <name> to something, reports a decision or shares a link or document' -and $setup -match 'With `"ask"`, show the exact text of every message' -and $setup -match "never send residents' personal details, ID numbers, bank details, passwords, codes")
+Check 'settings skill lists bridgeSend with default auto and keeps the never-send list' ($settingsSkill -match '\| `bridgeSend` \| `"auto"`, `"ask"` \| `"auto"` \|' -and $settingsSkill -match 'never sent' -and $settingsSkill -match 'all four defaults')
+Check 'setup turns on auto-update only after a pop-up yes, through the fixed command' ($setup -match '## 6\. Keep HandsUp up to date' -and $setup -match 'Keep HandsUp up to date by itself\? \(Recommended\)' -and $setup -match '\*\*auto-update\*\*\r?\n`powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ')
+. (Join-Path $plugin 'scripts\launcher.ps1')
+Check 'the auto-update command in setup is exactly the launcher for auto-update' ($setup.Contains('`' + (Get-HandsUpLauncher 'auto-update') + '`'))
+$runPs1 = Get-Content -LiteralPath (Join-Path $plugin 'scripts\run.ps1') -Raw
+Check 'run.ps1 knows the auto-update script name' ($runPs1 -match "'auto-update'")
 
 "FAILURES: $fail"
 exit $fail

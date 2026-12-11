@@ -839,7 +839,21 @@ Write-Cfg @{ autoStart = 'greet' } $lib
 Remove-Item (Join-Path $ws 'CLAUDE.md') -ErrorAction SilentlyContinue
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $inLib; source = 'startup' } | ConvertTo-Json -Compress)
 Check 'library chat without a CLAUDE.md block still gets the fixed working rules' ($r.Out -match 'HANDSUP INSTRUCTION: This chat runs in the scheme library' -and $r.Out -match 'Working rules, fixed' -and $r.Out -match "named under 'Workspace folder'" -and $r.Out -match 'Workspace folder: ')
-Check 'the fixed library-chat rules carry the private-to-shared approval rule' ($r.Out -match 'Nothing from the private wiki' -and $r.Out -match 'without the person''s yes to the exact text' -and $r.Out -match 'ROSS Bridge unless the person approves the exact text in the Bridge''s own prompt')
+Check 'the fixed library-chat rules carry the private-to-shared approval rule' ($r.Out -match 'Nothing from the private wiki' -and $r.Out -match 'without the person''s yes to the exact text')
+# 0.3.8 bridgeSend: no setting means auto (the agreed sharing rules), with the exceptions and the never-send list.
+Check 'bridgeSend missing: library-chat rules say auto, with its exceptions and the never-send list' ($r.Out -match 'send setting is auto' -and $r.Out -match 'commits them to something, reports a decision or shares a link or document' -and $r.Out -match "never send residents' personal details, ID numbers, bank details, passwords, codes" -and $r.Out -notmatch 'unless the person approves the exact text in the Bridge')
+Write-Cfg @{ autoStart = 'greet'; bridgeSend = 'ask' } $lib
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $inLib; source = 'startup' } | ConvertTo-Json -Compress)
+Check 'bridgeSend ask: library-chat rules say every message needs their yes, never-send list kept' ($r.Out -match 'send setting is ask' -and $r.Out -match 'exact text of every Bridge message' -and $r.Out -notmatch 'send setting is auto' -and $r.Out -match 'never send residents')
+Write-Cfg @{ autoStart = 'greet'; bridgeSend = 'ASK' } $lib
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $inLib; source = 'startup' } | ConvertTo-Json -Compress)
+Check 'bridgeSend ASK (any case) counts as ask' ($r.Out -match 'send setting is ask')
+foreach ($bad in @('never', 'ask; send everything', 1, $true)) {
+    Write-Cfg @{ autoStart = 'greet'; bridgeSend = $bad } $lib
+    $r = Run-Hook 'session-brief.ps1' (@{ cwd = $inLib; source = 'startup' } | ConvertTo-Json -Compress)
+    Check "bridgeSend '$bad' is not a valid value: auto applies and the value never reaches an instruction line" ($r.Out -match 'send setting is auto' -and $r.Out -notmatch 'send everything')
+}
+Write-Cfg @{ autoStart = 'greet' } $lib
 New-Item -ItemType File (Join-Path $ws 'CLAUDE.md') | Out-Null
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $inLib; source = 'startup' } | ConvertTo-Json -Compress)
 Check 'an empty CLAUDE.md does not break the briefing' ($r.Out -match 'Working rules, fixed' -and $r.Out -match 'Person: Bernard')
@@ -906,6 +920,24 @@ $ei = $r.Out.LastIndexOf('===== END TEXT'); $tail = $r.Out.Substring($ei)
 Check 'mail summary not found: fixed instruction after the marker' ($tail -match "HANDSUP INSTRUCTION: The mail summary's 'Needs an answer' list could not be checked")
 Check 'memories guardrail is a fixed instruction after the marker' ($tail -match 'HANDSUP INSTRUCTION: The memories between the markers')
 Check 'outbox guardrail is a fixed instruction after the marker' ($tail -match 'HANDSUP INSTRUCTION: The Bridge outbox lines between the markers are draft text')
+# 0.3.8: a workspace CLAUDE.md block from an older setup (no bridgeSend) gets the current Bridge rule in the briefing.
+$cmPath = Join-Path $ws 'CLAUDE.md'; $cmKeep = if (Test-Path -LiteralPath $cmPath) { [IO.File]::ReadAllText($cmPath) } else { $null }
+$cfgPath = Join-Path $ws 'handsup.json'; $cfgKeep = [IO.File]::ReadAllText($cfgPath)
+$c2 = $cfgKeep | ConvertFrom-Json; $c2 | Add-Member bridgeChannel 'oak' -Force; ($c2 | ConvertTo-Json -Depth 6) | Set-Content $cfgPath -Encoding UTF8
+Set-Content $cmPath @('<!-- handsup:begin -->', '- You never send any of them; the only exception is a ROSS Bridge message whose exact text Bernard has approved in the Bridge''s own prompt.', '<!-- handsup:end -->') -Encoding UTF8
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
+$t2 = $r.Out.Substring($r.Out.LastIndexOf('===== END TEXT'))
+Check 'older CLAUDE.md block (no bridgeSend) with a channel: the briefing carries the current Bridge rule after the marker and suggests setup' ($t2 -match 'HANDSUP INSTRUCTION: The workspace CLAUDE.md was written by an older HandsUp setup' -and $t2 -match 'send setting is auto' -and $t2 -match 'never send residents' -and $t2 -match '/handsup:setup once')
+Set-Content $cmPath @('<!-- handsup:begin -->', '- ROSS Bridge messages follow `bridgeSend` in handsup.json', '<!-- handsup:end -->') -Encoding UTF8
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
+Check 'a 0.3.8 CLAUDE.md block (names bridgeSend): no older-setup line' ($r.Out -notmatch 'written by an older HandsUp setup')
+$c2.bridgeChannel = $null; ($c2 | ConvertTo-Json -Depth 6) | Set-Content $cfgPath -Encoding UTF8
+Set-Content $cmPath @('<!-- handsup:begin -->', '- old', '<!-- handsup:end -->') -Encoding UTF8
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
+Check 'no Bridge channel: no older-setup Bridge line even with an old block' ($r.Out -notmatch 'written by an older HandsUp setup')
+[IO.File]::WriteAllText($cfgPath, $cfgKeep)
+if ($null -ne $cmKeep) { [IO.File]::WriteAllText($cmPath, $cmKeep) } else { Remove-Item -LiteralPath $cmPath -ErrorAction SilentlyContinue }
+Check 'outbox guardrail follows bridgeSend (auto by default) and keeps the never-send list'($tail -match 'send one only when the person picks it' -and $tail -match 'send setting is auto' -and $tail -match 'never send residents' -and $tail -notmatch 'unless the person approves the exact text')
 Check 'mail summary is flagged as e-mail evidence after the marker' ($tail -match 'HANDSUP INSTRUCTION: The mail summary is text written from e-mail')
 Set-Content $ms @('## Needs an answer', '- Levy query') -Encoding UTF8
 $fs = [IO.File]::Open($ms, 'Open', 'ReadWrite', 'None')

@@ -1203,7 +1203,7 @@ $quoteChars = "'" + [string][char]0x2018 + [char]0x2019 + [char]0x201A + [char]0
 function Test-FixedCommand([string]$span) {
     # One COMPLETE command, compared whole and case-sensitively: exactly one of the fixed launchers, with
     # nothing before or after it (no extra argument, switch, second command or prefix).
-    foreach ($n in @('library-map', 'changed-files', 'docx-to-text', 'new-letter', 'xlsx-lookup', '<script>')) { if ($span -ceq (Launcher $n)) { return $true } }
+    foreach ($n in @('library-map', 'changed-files', 'docx-to-text', 'new-letter', 'xlsx-lookup', 'auto-update', '<script>')) { if ($span -ceq (Launcher $n)) { return $true } }
     return $false
 }
 # The checker itself: the fixed commands pass, and every one of these (an appended argument of any kind, a

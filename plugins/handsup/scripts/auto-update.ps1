@@ -28,7 +28,15 @@ $file = Join-Path $dir 'settings.json'
 $bak = Join-Path $dir 'settings.json.handsup-bak'
 
 # 1. Git must be there: without it, a GitHub marketplace cannot be fetched and the switch would break the install.
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+# A Git installed a moment ago is not on this window's PATH yet, so its usual install folders count too
+# (Claude itself finds it on PATH once it is quit and opened again).
+$gitHere = [bool](Get-Command git -ErrorAction SilentlyContinue)
+$stdGit = @("$env:ProgramFiles\Git\cmd\git.exe", "$env:LOCALAPPDATA\Programs\Git\cmd\git.exe")
+# Test seam only (Windows resets ProgramFiles for every new process, so a test cannot move it): the test suite
+# sets this to look in its scratch folder instead. It can only make Git look present or missing.
+if ($env:HANDSUP_TEST_GIT_DIR) { $stdGit = @((Join-Path $env:HANDSUP_TEST_GIT_DIR 'git.exe')) }
+foreach ($g in $stdGit) { if (-not $gitHere -and $g -notmatch '^\\' -and [IO.File]::Exists($g)) { $gitHere = $true } }
+if (-not $gitHere) {
     Say 'GIT MISSING: Git for Windows is not installed, so automatic updates cannot be turned on. Nothing was changed.'
     exit 2
 }
