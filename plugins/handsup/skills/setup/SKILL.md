@@ -16,7 +16,7 @@ Ask in one pop-up (skip what is already in an existing `handsup.json`):
 - their name and role (for example "Estate Manager"),
 - the scheme's short name (for example "OAK" for Oakwood Estate) and full name,
 - their ROSS Bridge channel name, if Riaan gave them one (for example `oak`): 1 to 40 lower-case letters, digits or dashes; if what they give is not, ask again. Offer "None yet" (stored as `null`). On a run where the stored channel is `null`, ask again.
-- only when there is a channel and the existing `handsup.json` `settings` has no `bridgeSend`: how Claude sends ROSS Bridge messages. Options: "Send questions, updates and answers by themselves (Recommended)" (stored as `"auto"`) and "Ask me before every message" (stored as `"ask"`). Say in the question that documents, links, anything from their private notes and anything that commits them or reports a decision still wait for their yes; that residents' personal details, ID numbers, bank details, passwords, codes, keys and tokens are never sent, even with a yes; and that /handsup:settings changes it later.
+- only when there is a channel and the existing `handsup.json` `settings` has no `bridgeSend`: how Claude sends ROSS Bridge messages. Options: "Send questions, updates and answers by themselves (Recommended)" (stored as `"auto"`) and "Ask me before every message" (stored as `"ask"`). Say in the question that documents, links, anything from their private notes or private wiki, and anything that commits them or reports a decision still wait for their yes; that residents' personal details, ID numbers, bank details, passwords, codes, keys and tokens are never sent, even with a yes; and that /handsup:settings changes it later.
 
 ## 2. Find the scheme's synced SharePoint library
 Suggest candidates:

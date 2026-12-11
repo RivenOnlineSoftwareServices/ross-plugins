@@ -35,7 +35,7 @@ function Reset($settings, $knownJson = $null) {
 $realPF = $env:ProgramFiles; $realLocal = $env:LOCALAPPDATA
 # -NoGit: Git is neither on PATH nor in its usual install folders (those point into the scratch folder).
 # -GitInstalledNotOnPath: as -NoGit, but a git.exe sits in the scratch "Program Files\Git\cmd" (just installed).
-function Run([switch]$NoGit, [switch]$GitInstalledNotOnPath) {
+function Run([switch]$NoGit, [switch]$GitInstalledNotOnPath, [string]$With = $script) {
     $env:USERPROFILE = $Root
     if ($NoGit -or $GitInstalledNotOnPath) {
         $env:Path = (($realPath -split ';') | Where-Object { $_ -and -not (Test-Path -LiteralPath (Join-Path $_ 'git.exe')) -and -not (Test-Path -LiteralPath (Join-Path $_ 'git.cmd')) }) -join ';'
@@ -43,9 +43,20 @@ function Run([switch]$NoGit, [switch]$GitInstalledNotOnPath) {
         if (Test-Path -LiteralPath $pf) { Remove-Item -LiteralPath $pf -Recurse -Force }
         if ($GitInstalledNotOnPath) { New-Item -ItemType Directory -Force (Join-Path $pf 'Git\cmd') | Out-Null; Set-Content (Join-Path $pf 'Git\cmd\git.exe') 'x' }
     }
-    try { $o = powershell -NoProfile -ExecutionPolicy Bypass -File $script 2>&1 | Out-String; $script:code = $LASTEXITCODE }
+    try { $o = powershell -NoProfile -ExecutionPolicy Bypass -File $With 2>&1 | Out-String; $script:code = $LASTEXITCODE }
     finally { $env:USERPROFILE = $realProfile; $env:Path = $realPath; Remove-Item Env:HANDSUP_TEST_GIT_DIR -ErrorAction SilentlyContinue }
     return $o
+}
+# Fault injection without anything in the shipped script: a copy in the scratch folder gets code at one of its
+# "# <test-seam:NAME>" comment lines (Codex r3). The copy must differ from the script, or the test is void.
+function New-SeamCopy([string]$seam, [string]$code) {
+    $t = [IO.File]::ReadAllText($script)
+    $m = "# <test-seam:$seam>"
+    if (([regex]::Matches($t, [regex]::Escape($m))).Count -ne 1) { throw "seam $seam not found exactly once" }
+    $copy = Join-Path $Root "seam-$seam.ps1"
+    [IO.File]::WriteAllText($copy, $t.Replace($m, $code), (New-Object Text.UTF8Encoding $false))
+    if ([IO.File]::ReadAllText($copy) -eq $t) { throw "seam $seam did not apply" }
+    return $copy
 }
 function Canon($o) { return ($o | ConvertTo-Json -Depth 100 -Compress) }
 # The settings with the two expected changes taken out again, for comparing everything else.
@@ -128,16 +139,19 @@ Reset $zip
 $o = Run
 Check 'an old backup is replaced by this run''s own copy, never restored over the settings' ($code -eq 0 -and ([IO.File]::ReadAllText($bak) -eq $zip) -and (Is-On ([IO.File]::ReadAllText($file))))
 
-# 3d. Codex r1 P1: the write fails and the restore fails too: say so, never "put back".
+# 3d. Codex r1 P1 / r3: the write fails and the restore fails too: say so, never "put back".
 Reset $zip
-$env:HANDSUP_TEST_FAIL_AFTER_WRITE = 'lock'
-try { $o = Run -GitInstalledNotOnPath } finally { Remove-Item Env:HANDSUP_TEST_FAIL_AFTER_WRITE -ErrorAction SilentlyContinue; (Get-Item -LiteralPath $file).IsReadOnly = $false }
+$o = Run -With (New-SeamCopy 'after-write' "throw 'test: fails after the write'")
+Check 'write fails, restore works: exit 1, WRITE FAILED ... put back, file bytes equal the original' ($code -eq 1 -and $o -match 'WRITE FAILED: test: fails after the write' -and $o -match 'put back as they were' -and ([IO.File]::ReadAllText($file) -eq $zip))
+Reset $zip
+$t = [IO.File]::ReadAllText($script).Replace('# <test-seam:after-write>', "throw 'test: fails after the write'").Replace('# <test-seam:restore>', "throw 'test: restore fails'")
+$both = Join-Path $Root 'seam-both.ps1'; [IO.File]::WriteAllText($both, $t, (New-Object Text.UTF8Encoding $false))
+$o = Run -With $both
 Check 'write and restore both fail: exit 1, RESTORE FAILED (not "put back"), backup holds the original' ($code -eq 1 -and $o -match 'RESTORE FAILED' -and $o -notmatch 'put back as they were' -and ([IO.File]::ReadAllText($bak) -eq $zip))
-# The write fails but the restore works: the settings are back byte for byte.
-Reset $zip
-$env:HANDSUP_TEST_FAIL_AFTER_WRITE = 'throw'
-try { $o = Run -GitInstalledNotOnPath } finally { Remove-Item Env:HANDSUP_TEST_FAIL_AFTER_WRITE -ErrorAction SilentlyContinue }
-Check 'write fails, restore works: exit 1, WRITE FAILED ... put back, file equals the original' ($code -eq 1 -and $o -match 'WRITE FAILED' -and $o -match 'put back as they were' -and ([IO.File]::ReadAllText($file) -eq $zip))
+# A write failure on a settings.json this run creates leaves no empty file behind.
+Reset $null
+$o = Run -With (New-SeamCopy 'after-write' "throw 'test: fails after the write'")
+Check 'no settings.json before, write fails: exit 1, put back, and no file left behind' ($code -eq 1 -and $o -match 'put back as they were' -and -not (Test-Path -LiteralPath $file))
 # A read-only settings.json cannot be opened for writing: refused before anything is written.
 Reset $zip
 (Get-Item -LiteralPath $file).IsReadOnly = $true
@@ -146,14 +160,15 @@ Check 'read-only settings.json: exit 1, WRITE FAILED, nothing changed' ($code -e
 
 # 3d2. Codex r2: settings.json changed by someone else while this ran is never overwritten.
 Reset $zip
-$env:HANDSUP_TEST_CHANGE_BEFORE_WRITE = '1'
-try { $o = Run -GitInstalledNotOnPath } finally { Remove-Item Env:HANDSUP_TEST_CHANGE_BEFORE_WRITE -ErrorAction SilentlyContinue }
+$o = Run -With (New-SeamCopy 'before-lock' "[IO.File]::AppendAllText(`$file, ' ')")
 Check 'changed while running: exit 1, WRITE FAILED, the other change kept, ours not written' ($code -eq 1 -and $o -match 'changed while this ran' -and ([IO.File]::ReadAllText($file) -eq ($zip + ' ')))
 # Held open by another program without sharing: refused, nothing written.
 Reset $zip
 $hold = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 try { $o = Run } finally { $hold.Dispose() }
 Check 'settings.json held open by another program: exit 1, WRITE FAILED, unchanged' ($code -eq 1 -and $o -match 'WRITE FAILED' -and ([IO.File]::ReadAllText($file) -eq $zip))
+# Codex r3: no fault-injection switch ships in the script.
+Check 'the shipped script reads no HANDSUP_TEST_ variable other than the Git-folder seam' (@([regex]::Matches([IO.File]::ReadAllText($script), 'HANDSUP_TEST_\w+') | ForEach-Object Value | Sort-Object -Unique) -join ',' -eq 'HANDSUP_TEST_GIT_DIR')
 
 # 3e. Codex r1 P1: a folder registered as "ross" that is not a copy of this repository is left alone.
 $strangeJson = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "directory", "path": "' + $strange.Replace('\', '\\') + '" } } } }'
@@ -277,7 +292,7 @@ $ruleLines = @(
 foreach ($r in $ruleLines) {
     $line = Get-RuleLine ([string]$r[1]) ([string]$r[2])
     Check "never-send list is complete in the $($r[0]) line (personal details, ID numbers, bank details, passwords, codes, keys, tokens)" (Test-NeverList $line)
-    if ($r[3]) { Check "the $($r[0]) line keeps private notes behind a yes" ($line -match 'private notes') }
+    if ($r[3]) { Check "the $($r[0]) line keeps private notes and the private wiki behind a yes" ($line -match 'private notes' -and $line -match 'private wiki') }
 }
 # The scoped check must fail when one item is missing (shows it is not matching the whole file).
 $cut = (Get-RuleLine $settingsSkill '| `bridgeSend` |').Replace('tokens', 'x')

@@ -54,10 +54,16 @@ function Has-Prop($o, [string]$n) { return ($null -ne $o -and $null -ne $o.PSObj
 function Is-Obj($o) { return ($null -ne $o -and $o -isnot [array] -and $o.GetType().FullName -eq 'System.Management.Automation.PSCustomObject') }
 function Refuse([int]$code, [string]$msg) { Say $msg; exit $code }
 
+# Bytes to text as ReadAllText does it (a byte-order mark is honoured; otherwise UTF-8).
+function Get-Text([byte[]]$bytes) {
+    $sr = New-Object IO.StreamReader((New-Object IO.MemoryStream(, $bytes)), (New-Object Text.UTF8Encoding $false), $true)
+    try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+}
 $exists = [IO.File]::Exists($file)
 $text = $null
 if ($exists) {
-    try { $origBytes = [IO.File]::ReadAllBytes($file); $text = [IO.File]::ReadAllText($file) } catch { Refuse 1 "CANNOT READ: settings.json could not be read ($($_.Exception.Message)). Nothing was changed." }
+    # Read ONCE: the text parsed below, the backup and the locked comparison all come from these same bytes.
+    try { $origBytes = [IO.File]::ReadAllBytes($file); $text = Get-Text $origBytes } catch { Refuse 1 "CANNOT READ: settings.json could not be read ($($_.Exception.Message)). Nothing was changed." }
     if (-not $text.Trim()) { Refuse 1 'CANNOT READ: settings.json is empty, which is not valid JSON. Nothing was changed.' }
     try { $s = $text | ConvertFrom-Json } catch { Refuse 1 'CANNOT READ: settings.json is not valid JSON. Nothing was changed.' }
     if (-not (Is-Obj $s)) { Refuse 1 'CANNOT READ: settings.json does not hold a JSON object. Nothing was changed.' }
@@ -139,8 +145,10 @@ try { $same = ((Get-Rest $before) -ceq (Get-Rest ($json | ConvertFrom-Json))) } 
 if (-not $same) { Refuse 1 'WRITE FAILED: rewriting settings.json would have changed other settings. Nothing was changed; tell Riaan.' }
 
 # 6. Back up (a failed backup stops here, before anything is written), then write (UTF-8, no BOM) while holding
-#    settings.json locked, and only if it still holds exactly what was read: Claude or another program may have
-#    saved it while this ran, and that change must not be overwritten. Then read it back.
+#    settings.json open for this run alone, and only if it still holds exactly the bytes first read: Claude or another
+#    program may have saved it while this ran, and that change must not be overwritten. The read-back, and putting
+#    the old bytes back if anything fails, happen through the same exclusive handle, before it is let go.
+#    (Lines "# <test-seam:...>" are comments; only the test suite's own copy of this script puts code there.)
 function Get-B64($bytes) { if ($null -eq $bytes) { return '' } return [Convert]::ToBase64String([byte[]]$bytes) }
 if ($exists) {
     try {
@@ -148,50 +156,53 @@ if ($exists) {
         if ((Get-B64 ([IO.File]::ReadAllBytes($bak))) -cne (Get-B64 $origBytes)) { throw 'the backup copy does not match settings.json' }
     } catch { Refuse 1 "WRITE FAILED: the backup copy could not be made ($($_.Exception.Message)). Nothing was changed." }
 }
-# Test seam only: the test suite sets this (with its Git seam) to change settings.json just before the locked write.
-if ($env:HANDSUP_TEST_CHANGE_BEFORE_WRITE -and $env:HANDSUP_TEST_GIT_DIR) { [IO.File]::AppendAllText($file, ' ') }
 $newBytes = (New-Object Text.UTF8Encoding $false).GetBytes($json)
-$fs = $null
-try {
-    if ($exists) { $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
-    else { $fs = New-Object IO.FileStream($file, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
-} catch {
-    if ($fs) { $fs.Dispose() }
-    Refuse 1 "WRITE FAILED: settings.json is in use or changed while this ran ($($_.Exception.Message)). Nothing was changed; quit Claude and run this again."
-}
-$ms = New-Object IO.MemoryStream
-$fs.CopyTo($ms)
-if ((Get-B64 $ms.ToArray()) -cne (Get-B64 $(if ($exists) { $origBytes } else { $null }))) {
-    $fs.Dispose()
-    Refuse 1 'WRITE FAILED: settings.json changed while this ran. Nothing was changed; run this again.'
-}
-try {
-    $fs.Position = 0
-    $fs.SetLength(0)
-    $fs.Write($newBytes, 0, $newBytes.Length)
-    $fs.Flush()
-    $fs.Dispose(); $fs = $null
-    # Test seam only (with the Git seam): fail after the write; 'lock' also makes the file read-only so the
-    # restore fails too.
-    if ($env:HANDSUP_TEST_FAIL_AFTER_WRITE -and $env:HANDSUP_TEST_GIT_DIR) {
-        if ($env:HANDSUP_TEST_FAIL_AFTER_WRITE -eq 'lock') { (Get-Item -LiteralPath $file).IsReadOnly = $true }
-        throw 'test failure after the write'
-    }
-    $chk = [IO.File]::ReadAllText($file) | ConvertFrom-Json
-    $e = $chk.extraKnownMarketplaces.ross
-    if ($e.source.source -ne 'github' -or $e.source.repo -ne $repo -or $e.autoUpdate -ne $true -or [string]$chk.env.FORCE_AUTOUPDATE_PLUGINS -ne '1') { throw 'the read-back does not match' }
-    if ((Get-Rest $before) -cne (Get-Rest $chk)) { throw 'other settings changed on disk' }
-} catch {
-    $why = $_.Exception.Message
-    if ($fs) { try { $fs.Dispose() } catch {} }
-    # Put back exactly what was read (or remove the file this run created), then check that it worked.
-    $restored = $false
+$wantOld = if ($exists) { Get-B64 $origBytes } else { '' }
+function Read-Handle($fs) { $m = New-Object IO.MemoryStream; $fs.Position = 0; $fs.CopyTo($m); return , $m.ToArray() }
+function Invoke-LockedWrite {
+    $fs = $null; $created = $false
     try {
-        if ($exists) { [IO.File]::WriteAllBytes($file, [byte[]]$origBytes); $restored = ((Get-B64 ([IO.File]::ReadAllBytes($file))) -ceq (Get-B64 $origBytes)) }
-        else { if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }; $restored = -not [IO.File]::Exists($file) }
-    } catch { $restored = $false }
-    if ($restored) { Refuse 1 "WRITE FAILED: $why. Your settings were put back as they were." }
-    Refuse 1 "RESTORE FAILED: $why, and putting the old settings back also failed. Claude's settings file may be damaged; the copy from before this run is settings.json.handsup-bak in the .claude folder. Do not run this again; tell Riaan."
+        try {
+            if ($exists) { $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+            else { $fs = New-Object IO.FileStream($file, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $created = $true }
+        } catch { return "BUSY|$($_.Exception.Message)" }
+        try { $same = ((Get-B64 (Read-Handle $fs)) -ceq $wantOld) } catch { return "READ|$($_.Exception.Message)" }
+        if (-not $same) { return 'CHANGED|' }
+        try {
+            $fs.Position = 0; $fs.SetLength(0); $fs.Write($newBytes, 0, $newBytes.Length); $fs.Flush($true)
+            # <test-seam:after-write>
+            $chk = (Get-Text (Read-Handle $fs)) | ConvertFrom-Json
+            $e = $chk.extraKnownMarketplaces.ross
+            if ($e.source.source -ne 'github' -or $e.source.repo -ne $repo -or $e.autoUpdate -ne $true -or [string]$chk.env.FORCE_AUTOUPDATE_PLUGINS -ne '1') { throw 'the read-back does not match' }
+            if ((Get-Rest $before) -cne (Get-Rest $chk)) { throw 'other settings changed on disk' }
+            return 'OK|'
+        } catch {
+            $why = $_.Exception.Message
+            try {
+                # <test-seam:restore>
+                $fs.Position = 0; $fs.SetLength(0)
+                if ($exists) { $fs.Write($origBytes, 0, $origBytes.Length) }
+                $fs.Flush($true)
+                if ((Get-B64 (Read-Handle $fs)) -cne $wantOld) { throw 'the old settings did not come back' }
+                return "RESTORED|$why"
+            } catch { return "RESTOREFAIL|$why" }
+        }
+    } finally {
+        if ($fs) { try { $fs.Dispose() } catch { } }
+        # A settings.json this run created and left empty (it failed before or during the write) is removed again.
+        if ($created -and [IO.File]::Exists($file)) { try { if ((New-Object IO.FileInfo $file).Length -eq 0) { [IO.File]::Delete($file) } } catch { } }
+    }
+}
+# <test-seam:before-lock>
+$res = [string](Invoke-LockedWrite)
+$kindOut = $res.Split('|')[0]; $why = $res.Substring($kindOut.Length + 1)
+switch ($kindOut) {
+    'OK' { }
+    'BUSY' { Refuse 1 "WRITE FAILED: settings.json is in use ($why). Nothing was changed; quit Claude and run this again." }
+    'READ' { Refuse 1 "WRITE FAILED: settings.json could not be read again ($why). Nothing was changed." }
+    'CHANGED' { Refuse 1 'WRITE FAILED: settings.json changed while this ran. Nothing was changed; run this again.' }
+    'RESTORED' { Refuse 1 "WRITE FAILED: $why. Your settings were put back as they were." }
+    default { Refuse 1 "RESTORE FAILED: $why, and putting the old settings back also failed. Claude's settings file may be damaged; the copy from before this run is settings.json.handsup-bak in the .claude folder. Do not run this again; tell Riaan." }
 }
 
 Say 'AUTO-UPDATE ON'

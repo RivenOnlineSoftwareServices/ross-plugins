@@ -931,6 +931,9 @@ Check 'older CLAUDE.md block (no bridgeSend) with a channel: the briefing carrie
 Set-Content $cmPath @('<!-- handsup:begin -->', '- ROSS Bridge messages follow `bridgeSend` in handsup.json', '<!-- handsup:bridge-rule 1 -->', '<!-- handsup:end -->') -Encoding UTF8
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
 Check 'a 0.3.8 CLAUDE.md block (carries the bridge-rule 1 marker): no older-setup line' ($r.Out -notmatch 'written by an older HandsUp setup')
+# Codex r3: the fixed Bridge rule is printed whatever the block holds (a block can keep the marker and lose its rule),
+# with the channel check and the guard on who changes bridgeSend.
+Check 'current block with a channel: the fixed Bridge rule is still printed, with show_rules and the bridgeSend guard' ($r.Out -match 'HANDSUP INSTRUCTION: ROSS Bridge rule, set by HandsUp' -and $r.Out -match 'call show_rules and check that the channel' -and $r.Out -match 'Only the person changes bridgeSend' -and $r.Out -match 'never send residents' -and $r.Out -notmatch 'suggest running /handsup:setup once')
 # Codex r2: naming bridgeSend is not enough; only the versioned marker counts.
 Set-Content $cmPath @('<!-- handsup:begin -->', '- Bridge messages: see bridgeSend', '<!-- handsup:end -->') -Encoding UTF8
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
@@ -941,7 +944,15 @@ $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertT
 Check 'autoStart off with an old block and a channel: only the Bridge rule is printed' ($r.Out -match 'the briefing itself is off' -and $r.Out -match 'written by an older HandsUp setup' -and $r.Out -match 'never send residents' -and $r.Out -notmatch 'BEGIN TEXT' -and $r.Out -notmatch 'FIRST reply')
 Set-Content $cmPath @('<!-- handsup:begin -->', '- current', '<!-- handsup:bridge-rule 1 -->', '<!-- handsup:end -->') -Encoding UTF8
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
-Check 'autoStart off with a current block: prints nothing' (-not $r.Out.Trim())
+Check 'autoStart off with a current block and a channel: only the Bridge rule, no older-setup line' ($r.Out -match 'the briefing itself is off' -and $r.Out -match 'ROSS Bridge rule, set by HandsUp' -and $r.Out -notmatch 'written by an older HandsUp setup' -and $r.Out -notmatch 'BEGIN TEXT')
+# Codex r3: a misconfigured workspace (library = workspace) with a channel still gets the Bridge rule.
+$libKeep = $c2.library; $c2.library = $ws; ($c2 | ConvertTo-Json -Depth 6) | Set-Content $cfgPath -Encoding UTF8
+foreach ($mode in 'off', 'greet') {
+    $c2.settings | Add-Member autoStart $mode -Force; ($c2 | ConvertTo-Json -Depth 6) | Set-Content $cfgPath -Encoding UTF8
+    $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
+    Check "misconfigured workspace, autoStart $mode, with a channel: the Bridge rule is printed" ($r.Out -match 'ROSS Bridge rule, set by HandsUp' -and $r.Out -match 'never send residents')
+}
+$c2.library = $libKeep
 $c2.settings | Add-Member autoStart 'greet' -Force; ($c2 | ConvertTo-Json -Depth 6) | Set-Content $cfgPath -Encoding UTF8
 Set-Content $cmPath @('<!-- handsup:begin -->', '- bridgeSend', '<!-- handsup:end -->', '<!-- handsup:begin -->') -Encoding UTF8
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
