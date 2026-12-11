@@ -178,7 +178,11 @@ $o = Run -With (New-SeamCopy 'after-tmp' "[IO.File]::AppendAllText(`$file, ' ')"
 Check 'changed before the swap: exit 1, WRITE FAILED, caught by the compare (not the swap-back), the other version kept, no temp left' ($code -eq 1 -and $o -match 'changed while this ran. Nothing was changed; run this again' -and $o -notmatch 'put back' -and ([IO.File]::ReadAllText($file) -eq ($zip + ' ')) -and (Get-Temps).Count -eq 0)
 Reset $zip
 $o = Run -With (New-SeamCopy 'before-replace' "[IO.File]::AppendAllText(`$file, ' ')")
-Check 'changed in the gap just before the swap: exit 1, CHECK NEEDED naming the file that holds the other version, nothing swapped back' ($code -eq 1 -and $o -match 'CHECK NEEDED: another program saved' -and $o.Contains((Split-Path (Get-Bak) -Leaf)) -and ([IO.File]::ReadAllText((Get-Bak)) -eq ($zip + ' ')) -and (Is-On ([IO.File]::ReadAllText($file))))
+Check 'changed in the gap just before the swap: exit 1, CHECK NEEDED naming the file that holds the other version, nothing swapped back' ($code -eq 1 -and $o -match 'CHECK NEEDED: another program saved' -and $o -notmatch 'is now in place' -and $o.Contains((Split-Path (Get-Bak) -Leaf)) -and ([IO.File]::ReadAllText((Get-Bak)) -eq ($zip + ' ')) -and (Is-On ([IO.File]::ReadAllText($file))))
+# Codex PR 17 r2: a backup that cannot be read after the swap is reported as unchecked, never as another program's save.
+Reset $zip
+$o = Run -With (New-SeamCopy 'after-replace' "[IO.File]::Delete(`$bak)")
+Check 'backup unreadable after the swap: exit 1, CHECK NEEDED saying the copy could not be checked (not "another program saved")' ($code -eq 1 -and $o -match 'CHECK NEEDED: the copy of the earlier settings, settings.json.handsup-bak-' -and $o -match 'could not be checked' -and $o -notmatch 'another program saved')
 # Codex PR 17 r1: the swap fails half-way (the old file already moved to the backup name): moved back only when safe.
 Reset $zip
 $o = Run -With (New-SeamCopy 'before-replace' "[IO.File]::Move(`$file, `$bak); `$tmp = 'C:/no-such-folder-handsup/x'")

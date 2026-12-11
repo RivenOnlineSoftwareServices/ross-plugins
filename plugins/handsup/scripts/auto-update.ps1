@@ -372,11 +372,15 @@ if (-not $exists) {
     }
     # The backup is what settings.json held at the moment of the swap. If that is not what this run read, another
     # program saved settings.json in the gap. Nothing is swapped back (that could overwrite a still newer save); the
-    # person is told where that version is (Codex PR 17 r1).
-    $bakB64 = ''
-    try { $bakB64 = Get-B64 ([IO.File]::ReadAllBytes($bak)) } catch { }
+    # person is told only what was verified (Codex PR 17 r1, r2).
+    # <test-seam:after-replace>
+    $bakB64 = $null; $bakErr = ''
+    try { $bakB64 = Get-B64 ([IO.File]::ReadAllBytes($bak)) } catch { $bakErr = $_.Exception.Message }
+    if ($null -eq $bakB64) {
+        Refuse 1 "CHECK NEEDED: the copy of the earlier settings, $bakName in the .claude folder, could not be checked after the change ($bakErr). Claude's settings file needs checking. Do not run this again; tell Riaan."
+    }
     if ($bakB64 -cne (Get-B64 $origBytes)) {
-        Refuse 1 "CHECK NEEDED: another program saved Claude's settings file at the same moment as this run. HandsUp's version is now in place; the other version is $bakName in the .claude folder. Do not run this again; tell Riaan."
+        Refuse 1 "CHECK NEEDED: another program saved Claude's settings file at the same moment as this run; the version it had saved is $bakName in the .claude folder. Claude's settings file needs checking. Do not run this again; tell Riaan."
     }
 }
 # Read back what is now in place. A failure here comes after the swap, so it is never reported as "nothing changed".
