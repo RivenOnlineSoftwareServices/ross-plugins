@@ -19,9 +19,10 @@
 #   exit 1 "CANNOT READ"   - settings.json exists but is empty, not valid JSON, not an object, or has an
 #                            extraKnownMarketplaces/env that is not an object (or cannot be read).
 #   exit 1 "WRITE FAILED"  - the new settings could not be prepared, written or swapped in, or settings.json
-#                            changed while this ran; settings.json is as it was (or holds the other program's version).
-#   exit 1 "RESTORE FAILED" - the swap failed half-way, or another program's version could not be put back; the
-#                            message names the file in the .claude folder that holds it. Do not run again; tell Riaan.
+#                            changed while this ran; settings.json is exactly as it was (checked, or put back).
+#   exit 1 "CHECK NEEDED"  - anything after the swap could not be confirmed: the swap failed half-way, another
+#                            program saved settings.json at the same moment, or the read-back failed. Nothing is
+#                            undone automatically; the message names the earlier copy. Do not run again; tell Riaan.
 # How it writes (v2): only the two values are edited, in the original text; the result goes to a temp file, is
 # checked, and replaces settings.json in one step (File.Replace, keeping this run's own backup
 # settings.json.handsup-bak-<date>-<id>), so settings.json is never half-written.
@@ -228,6 +229,10 @@ function Test-HandsUpFolder([string]$path) {
         return ([string]$p.name -eq 'handsup')
     } catch { return $false }
 }
+function Test-SourceFields($src) {
+    $allowed = switch ([string](Get-Prop $src 'source')) { 'github' { @('source', 'repo', 'ref') } 'directory' { @('source', 'path') } default { @() } }
+    foreach ($pn in $src.PSObject.Properties.Name) { if ($allowed -notcontains $pn) { Refuse 2 $other } }
+}
 $other = 'OTHER SOURCE: the "ross" plugin marketplace on this computer points somewhere HandsUp does not recognise. Nothing was changed; tell Riaan.'
 if (Has-Prop $ekm 'ross') {
     $entry = Get-Prop $ekm 'ross'
@@ -235,9 +240,8 @@ if (Has-Prop $ekm 'ross') {
     $cur = Get-Prop $entry 'source'
     # Only the fields each source kind has are accepted; anything else (say a "path" on a GitHub source, which would
     # pick another marketplace inside the repository) is refused, never dropped or ignored (Codex r7, rung 2).
-    $allowed = switch ([string](Get-Prop $cur 'source')) { 'github' { @('source', 'repo', 'ref') } 'directory' { @('source', 'path') } default { @() } }
     foreach ($pn in $entry.PSObject.Properties.Name) { if ('source', 'autoUpdate' -notcontains $pn) { Refuse 2 $other } }
-    foreach ($pn in $cur.PSObject.Properties.Name) { if ($allowed -notcontains $pn) { Refuse 2 $other } }
+    Test-SourceFields $cur
 } else {
     $entry = $null; $cur = $null
     $kf = Join-Path $dir 'plugins\known_marketplaces.json'
@@ -249,6 +253,7 @@ if (Has-Prop $ekm 'ross') {
             if (-not (Is-Obj (Get-Prop $k 'ross'))) { Refuse 2 $other }
             $cur = Get-Prop (Get-Prop $k 'ross') 'source'
             if (-not (Is-Obj $cur)) { Refuse 2 $other }
+            Test-SourceFields $cur
         }
     }
 }
@@ -322,6 +327,8 @@ if ($why) { Refuse 1 "WRITE FAILED: the new settings could not be prepared safel
 #    (Lines "# <test-seam:...>" are comments; only the test suite's own copy of this script puts code there.)
 function Get-B64($bytes) { if ($null -eq $bytes) { return '' } return [Convert]::ToBase64String([byte[]]$bytes) }
 $newBytes = (New-Object Text.UTF8Encoding $false).GetBytes($json)
+# A byte-order mark the file had is kept, so no byte outside the two values changes (Codex PR 17 r1).
+if ($exists -and $origBytes.Length -ge 3 -and $origBytes[0] -eq 0xEF -and $origBytes[1] -eq 0xBB -and $origBytes[2] -eq 0xBF) { $newBytes = [byte[]](@([byte]0xEF, [byte]0xBB, [byte]0xBF) + $newBytes) }
 $tmp = Join-Path $dir ('settings.json.handsup-new-' + [guid]::NewGuid().ToString('N'))
 function Remove-Tmp { if ([IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } } }
 try {
@@ -347,31 +354,38 @@ if (-not $exists) {
     try { [IO.File]::Replace($tmp, $file, $bak) } catch {
         $err = $_.Exception.Message
         Remove-Tmp
-        # Replace can fail after moving the old file to the backup name; then the backup is moved back.
+        # The swap failed. Look at what is actually there now, and say so; never guess (Codex PR 17 r1).
+        $nowB64 = $null
+        try { if ([IO.File]::Exists($file)) { $nowB64 = Get-B64 ([IO.File]::ReadAllBytes($file)) } } catch { }
+        if ($nowB64 -ceq (Get-B64 $origBytes)) { Refuse 1 "WRITE FAILED: the new settings could not be put in place ($err). Nothing was changed." }
+        # Replace can fail after moving the old file to the backup name. Then, and only then, the backup is moved
+        # back: File.Move never overwrites, so a settings.json another program made meanwhile is never replaced.
         if (-not [IO.File]::Exists($file) -and [IO.File]::Exists($bak)) {
-            try { [IO.File]::Move($bak, $file) } catch { }
-            if ([IO.File]::Exists($file) -and (Get-B64 ([IO.File]::ReadAllBytes($file))) -ceq (Get-B64 $origBytes)) { Refuse 1 "WRITE FAILED: $err. Your settings were put back as they were." }
-            Refuse 1 "RESTORE FAILED: $err, and putting the old settings back also failed. Claude's settings file may be missing; the copy from before this run is $bakName in the .claude folder. Do not run this again; tell Riaan."
+            try {
+                if ((Get-B64 ([IO.File]::ReadAllBytes($bak))) -ceq (Get-B64 $origBytes)) {
+                    [IO.File]::Move($bak, $file)
+                    if ((Get-B64 ([IO.File]::ReadAllBytes($file))) -ceq (Get-B64 $origBytes)) { Refuse 1 "WRITE FAILED: the new settings could not be put in place ($err). Your settings were put back as they were." }
+                }
+            } catch [System.Management.Automation.ExitException] { throw } catch { }
         }
-        Refuse 1 "WRITE FAILED: the new settings could not be put in place ($err). Nothing was changed."
+        Refuse 1 "CHECK NEEDED: the new settings could not be put in place ($err), and Claude's settings file is not as it was. The copy from before this run is $bakName in the .claude folder, if it is there. Do not run this again; tell Riaan."
     }
     # The backup is what settings.json held at the moment of the swap. If that is not what this run read, another
-    # program saved settings.json in the gap: put its version back, in one step, and refuse.
-    $bakBytes = $null
-    try { $bakBytes = [IO.File]::ReadAllBytes($bak) } catch { }
-    if ((Get-B64 $bakBytes) -cne (Get-B64 $origBytes)) {
-        try {
-            # <test-seam:before-swap-back>
-            [IO.File]::Replace($bak, $file, [NullString]::Value)   # (plain $null reaches .NET as an empty path)
-            Refuse 1 'WRITE FAILED: settings.json changed while this ran; that newer version was put back. Run this again.'
-        } catch [System.Management.Automation.ExitException] { throw } catch {
-            Refuse 1 "RESTORE FAILED: settings.json changed while this ran, and putting that version back failed ($($_.Exception.Message)). It is $bakName in the .claude folder. Do not run this again; tell Riaan."
-        }
+    # program saved settings.json in the gap. Nothing is swapped back (that could overwrite a still newer save); the
+    # person is told where that version is (Codex PR 17 r1).
+    $bakB64 = ''
+    try { $bakB64 = Get-B64 ([IO.File]::ReadAllBytes($bak)) } catch { }
+    if ($bakB64 -cne (Get-B64 $origBytes)) {
+        Refuse 1 "CHECK NEEDED: another program saved Claude's settings file at the same moment as this run. HandsUp's version is now in place; the other version is $bakName in the .claude folder. Do not run this again; tell Riaan."
     }
 }
-# Read back what is now in place.
+# Read back what is now in place. A failure here comes after the swap, so it is never reported as "nothing changed".
+# <test-seam:before-readback>
 try { $why = Test-Result (Get-Text ([IO.File]::ReadAllBytes($file))) } catch { $why = $_.Exception.Message }
-if ($why) { Refuse 1 "WRITE FAILED: settings.json changed again right after this run wrote it ($why). Run this again." }
+if ($why) {
+    $prev = $(if ($exists) { "The copy from before this run is $bakName in the .claude folder." } else { 'There was no settings file before this run.' })
+    Refuse 1 "CHECK NEEDED: Claude's settings file could not be checked after the change ($why). $prev Do not run this again; tell Riaan."
+}
 
 Say 'AUTO-UPDATE ON'
 switch ($was) {

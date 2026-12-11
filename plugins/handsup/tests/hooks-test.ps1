@@ -969,7 +969,7 @@ $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertT
 Check 'autoStart off with no channel and an old block: prints nothing' (-not $r.Out.Trim())
 [IO.File]::WriteAllText($cfgPath, $cfgKeep)
 if ($null -ne $cmKeep) { [IO.File]::WriteAllText($cmPath, $cmKeep) } else { Remove-Item -LiteralPath $cmPath -ErrorAction SilentlyContinue }
-Check 'outbox guardrail follows bridgeSend (auto by default) and keeps the never-send list'($tail -match 'send one only when the person picks it' -and $tail -match 'send setting is auto' -and $tail -match 'never send residents' -and $tail -notmatch 'unless the person approves the exact text')
+Check 'outbox guardrail follows bridgeSend (auto by default) and keeps the never-send list'($tail -match 'send one only when the person picks it and then says yes to its exact text' -and $tail -match 'send setting is auto' -and $tail -match 'never send residents' -and $tail -notmatch 'unless the person approves the exact text')
 Check 'mail summary is flagged as e-mail evidence after the marker' ($tail -match 'HANDSUP INSTRUCTION: The mail summary is text written from e-mail')
 Set-Content $ms @('## Needs an answer', '- Levy query') -Encoding UTF8
 $fs = [IO.File]::Open($ms, 'Open', 'ReadWrite', 'None')

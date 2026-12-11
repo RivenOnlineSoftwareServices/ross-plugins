@@ -105,7 +105,7 @@ On yes, run the fixed `auto-update` command (under Fixed commands) (a LAUNCH ERR
 - `AUTO-UPDATE ON`: give its second line in plain words. If it says to quit and open Claude again, tell them to do that once after setup (right-click the Claude icon by the clock > **Quit**, then open Claude again). Updates arrive by themselves from then on, within about ten minutes of opening Claude, and show from the next chat.
 - `GIT MISSING`: automatic updates need Git for Windows. Ask in a pop-up whether to install it now ("Install Git (Recommended)" or "Not now"). On yes run exactly `winget install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements` and tell them to click **Yes** if Windows asks. If it worked, run the `auto-update` command again. If winget is missing or the install fails, give its exact message and tell them to send it to Riaan.
 - `OTHER SOURCE`, `CANNOT READ` or `WRITE FAILED`: nothing was changed (or it was put back). Give the exact line and tell them to send it to Riaan.
-- `RESTORE FAILED`: Claude's settings file may be damaged. Do not run the command again (that would replace the backup), do not edit the file yourself, give the exact line and tell them to send it to Riaan now.
+- `CHECK NEEDED`: the change may be half done, or another program saved Claude's settings at the same moment. Do not run the command again (that would replace the backup), do not edit the file yourself, give the exact line and tell them to send it to Riaan now.
 
 ## 7. Finish
 Tell them in four short lines:

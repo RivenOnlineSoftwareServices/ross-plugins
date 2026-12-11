@@ -178,12 +178,30 @@ $o = Run -With (New-SeamCopy 'after-tmp' "[IO.File]::AppendAllText(`$file, ' ')"
 Check 'changed before the swap: exit 1, WRITE FAILED, caught by the compare (not the swap-back), the other version kept, no temp left' ($code -eq 1 -and $o -match 'changed while this ran. Nothing was changed; run this again' -and $o -notmatch 'put back' -and ([IO.File]::ReadAllText($file) -eq ($zip + ' ')) -and (Get-Temps).Count -eq 0)
 Reset $zip
 $o = Run -With (New-SeamCopy 'before-replace' "[IO.File]::AppendAllText(`$file, ' ')")
-Check 'changed in the gap just before the swap: the other version is put back, exit 1' ($code -eq 1 -and $o -match 'that newer version was put back' -and ([IO.File]::ReadAllText($file) -eq ($zip + ' ')))
+Check 'changed in the gap just before the swap: exit 1, CHECK NEEDED naming the file that holds the other version, nothing swapped back' ($code -eq 1 -and $o -match 'CHECK NEEDED: another program saved' -and $o.Contains((Split-Path (Get-Bak) -Leaf)) -and ([IO.File]::ReadAllText((Get-Bak)) -eq ($zip + ' ')) -and (Is-On ([IO.File]::ReadAllText($file))))
+# Codex PR 17 r1: the swap fails half-way (the old file already moved to the backup name): moved back only when safe.
 Reset $zip
-$t2 = [IO.File]::ReadAllText($script).Replace('# <test-seam:before-replace>', "[IO.File]::AppendAllText(`$file, ' ')").Replace('# <test-seam:before-swap-back>', "throw 'test: swap back fails'")
-$both = Join-Path $Root 'seam-both.ps1'; [IO.File]::WriteAllText($both, $t2, (New-Object Text.UTF8Encoding $false))
-$o = Run -With $both
-Check 'putting the other version back fails: exit 1, RESTORE FAILED naming the file that holds it' ($code -eq 1 -and $o -match 'RESTORE FAILED' -and $o.Contains((Split-Path (Get-Bak) -Leaf)) -and ([IO.File]::ReadAllText((Get-Bak)) -eq ($zip + ' ')))
+$o = Run -With (New-SeamCopy 'before-replace' "[IO.File]::Move(`$file, `$bak); `$tmp = 'C:/no-such-folder-handsup/x'")
+Check 'swap fails half-way: exit 1, WRITE FAILED, settings put back exactly' ($code -eq 1 -and $o -match 'WRITE FAILED' -and $o -match 'put back as they were' -and ([IO.File]::ReadAllText($file) -eq $zip))
+Reset $zip
+$o = Run -With (New-SeamCopy 'before-replace' "[IO.File]::Move(`$file, `$bak); [IO.File]::WriteAllText(`$file, '{ `"theirs`": 1 }'); `$tmp = 'C:/no-such-folder-handsup/x'")
+Check 'swap fails and settings.json is not the old file: exit 1, CHECK NEEDED naming the backup, nothing overwritten' ($code -eq 1 -and $o -match 'CHECK NEEDED' -and $o -notmatch 'Nothing was changed' -and $o.Contains((Split-Path (Get-Bak) -Leaf)) -and ([IO.File]::ReadAllText($file) -eq '{ "theirs": 1 }') -and ([IO.File]::ReadAllText((Get-Bak)) -eq $zip))
+# Codex PR 17 r1: a failure after the swap is never reported as "nothing changed".
+Reset $zip
+$o = Run -With (New-SeamCopy 'before-readback' "[IO.File]::WriteAllText(`$file, '{')")
+Check 'read-back after the swap fails: exit 1, CHECK NEEDED naming the backup, never "nothing changed"' ($code -eq 1 -and $o -match 'CHECK NEEDED: Claude''s settings file could not be checked' -and $o -notmatch 'Nothing was changed' -and $o.Contains((Split-Path (Get-Bak) -Leaf)) -and ([IO.File]::ReadAllText((Get-Bak)) -eq $zip))
+Reset $zip
+$o = Run -With (New-SeamCopy 'before-readback' "[IO.File]::Delete(`$file)")
+Check 'settings.json gone right after the swap: exit 1, CHECK NEEDED' ($code -eq 1 -and $o -match 'CHECK NEEDED' -and $o -notmatch 'Nothing was changed')
+Reset $null
+$o = Run -With (New-SeamCopy 'before-readback' "[IO.File]::WriteAllText(`$file, '{')")
+Check 'no settings.json before, read-back fails: exit 1, CHECK NEEDED saying there was none before' ($code -eq 1 -and $o -match 'CHECK NEEDED' -and $o -match 'no settings file before')
+# Codex PR 17 r1: a UTF-8 byte-order mark is kept, so no byte outside the two values changes.
+Reset $null
+[IO.File]::WriteAllBytes($file, [byte[]](@([byte]0xEF, [byte]0xBB, [byte]0xBF) + $utf8.GetBytes('{ "model": "opus" }')))
+$o = Run
+$nb = [IO.File]::ReadAllBytes($file)
+Check 'settings.json with a byte-order mark: on, and the mark is kept' ($code -eq 0 -and $nb.Length -gt 4 -and $nb[0] -eq 0xEF -and $nb[1] -eq 0xBB -and $nb[2] -eq 0xBF -and $nb[3] -eq 0x7B -and (Is-On ($utf8.GetString($nb, 3, $nb.Length - 3))))
 
 # Codex r4: with no settings.json, it is never created in place: a temp file is written, checked, then moved in.
 Reset $null
@@ -292,7 +310,7 @@ $badBytes = [byte[]](0x7B, 0x22, 0x6E, 0x22, 0x3A, 0x22, 0x61, 0xFF, 0x62, 0x22,
 $o = Run
 Check 'malformed UTF-8 byte in a string: exit 1, CANNOT READ, bytes unchanged' ($code -eq 1 -and $o -match 'CANNOT READ' -and ([Convert]::ToBase64String([IO.File]::ReadAllBytes($file)) -eq [Convert]::ToBase64String($badBytes)))
 # Rung 2: with no ross entry in settings.json, Claude's own marketplace record must be a clean JSON object.
-foreach ($kj in @('[1, 2]', '"x"', '{ "ross": { "source": { "source": "github", "repo": "a/b" } }, }', '{ "ross": 1, "ross": 2 }', '{ "ross": 5 }', '{ "other": 1, }', '{ "other": [1, 2, ] }', '{ "other": 1, "other": 2 }')) {
+foreach ($kj in @('[1, 2]', '"x"', '{ "ross": { "source": { "source": "github", "repo": "a/b" } }, }', '{ "ross": 1, "ross": 2 }', '{ "ross": 5 }', '{ "other": 1, }', '{ "other": [1, 2, ] }', '{ "other": 1, "other": 2 }', '{ "ross": { "source": { "source": "github", "repo": "RivenOnlineSoftwareServices/ross-plugins", "path": "sub" } } }')) {
     Reset '{ "model": "opus" }' $kj
     $o = Run
     Check "marketplace record not usable ($kj): refused, settings.json unchanged" ($code -ne 0 -and ($o -match 'CANNOT READ' -or $o -match 'OTHER SOURCE') -and ([IO.File]::ReadAllText($file) -eq '{ "model": "opus" }'))
@@ -383,7 +401,8 @@ Check 'Test-NeverList fails when tokens is removed from the settings row' (-not 
 Check 'session-brief auto rule keeps private notes and wiki behind a yes' ($brief -match "passes on anything from their private notes or private wiki")
 Check 'Codex r6: a bridgeSend change later in the chat replaces the start-of-chat rule (briefing and settings skill)' ($brief -match 'their new choice replaces this one from then on' -and $settingsSkill -match 'replaces the send setting the briefing named at the start of this chat' -and $settingsSkill -match 'a change to "ask" means every later message in this chat waits for their yes')
 Check 'start step 2 points outbox sending at step 5 (no blanket "without their yes")' ($startSkill -match 'nothing in it is sent unless they pick it in step 5')
-Check 'setup handles RESTORE FAILED: do not run again, tell Riaan' ($setup -match '`RESTORE FAILED`: .*Do not run the command again')
+Check 'setup handles CHECK NEEDED: do not run again, tell Riaan' ($setup -match '`CHECK NEEDED`: .*Do not run the command again')
+Check 'Codex PR 17 r1: every outbox line needs a yes to its exact text, whatever bridgeSend says' ($startSkill -match 'every line goes only after their yes to its exact text, whatever `bridgeSend` says')
 Check 'library-chat working rules exempt Bridge messages from the general no-send rule' ($brief -match 'except ROSS Bridge messages, which follow the Bridge rule below')
 $runPs1 = Get-Content -LiteralPath (Join-Path $plugin 'scripts\run.ps1') -Raw
 Check 'run.ps1 knows the auto-update script name' ($runPs1 -match "'auto-update'")
