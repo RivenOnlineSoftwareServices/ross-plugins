@@ -148,10 +148,17 @@ $t = [IO.File]::ReadAllText($script).Replace('# <test-seam:after-write>', "throw
 $both = Join-Path $Root 'seam-both.ps1'; [IO.File]::WriteAllText($both, $t, (New-Object Text.UTF8Encoding $false))
 $o = Run -With $both
 Check 'write and restore both fail: exit 1, RESTORE FAILED (not "put back"), backup holds the original' ($code -eq 1 -and $o -match 'RESTORE FAILED' -and $o -notmatch 'put back as they were' -and ([IO.File]::ReadAllText($bak) -eq $zip))
-# A write failure on a settings.json this run creates leaves no empty file behind.
+# Codex r4: with no settings.json, it is never created in place: a temp file is written, checked, then moved in.
+function Get-Temps { return @(Get-ChildItem -LiteralPath $dir -Force -Filter 'settings.json.handsup-new-*') }
 Reset $null
-$o = Run -With (New-SeamCopy 'after-write' "throw 'test: fails after the write'")
-Check 'no settings.json before, write fails: exit 1, put back, and no file left behind' ($code -eq 1 -and $o -match 'put back as they were' -and -not (Test-Path -LiteralPath $file))
+$o = Run -With (New-SeamCopy 'new-after-write' "throw 'test: fails after the write'")
+Check 'no settings.json before, write fails: exit 1, WRITE FAILED, nothing changed, no settings.json and no temp file left' ($code -eq 1 -and $o -match 'WRITE FAILED: the new settings.json could not be written' -and $o -match 'Nothing was changed' -and -not (Test-Path -LiteralPath $file) -and (Get-Temps).Count -eq 0)
+Reset $null
+$o = Run -With (New-SeamCopy 'before-move' "[IO.File]::WriteAllText(`$file, '{ `"theirs`": true }')")
+Check 'no settings.json before, another program makes one meanwhile: exit 1, theirs kept, no temp file left' ($code -eq 1 -and $o -match 'changed while this ran' -and ([IO.File]::ReadAllText($file) -eq '{ "theirs": true }') -and (Get-Temps).Count -eq 0)
+Reset $null
+$o = Run
+Check 'no settings.json before: created through the temp file, on, no temp file left' ($code -eq 0 -and (Is-On ([IO.File]::ReadAllText($file))) -and (Get-Temps).Count -eq 0)
 # A read-only settings.json cannot be opened for writing: refused before anything is written.
 Reset $zip
 (Get-Item -LiteralPath $file).IsReadOnly = $true

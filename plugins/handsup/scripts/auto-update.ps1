@@ -160,11 +160,10 @@ $newBytes = (New-Object Text.UTF8Encoding $false).GetBytes($json)
 $wantOld = if ($exists) { Get-B64 $origBytes } else { '' }
 function Read-Handle($fs) { $m = New-Object IO.MemoryStream; $fs.Position = 0; $fs.CopyTo($m); return , $m.ToArray() }
 function Invoke-LockedWrite {
-    $fs = $null; $created = $false
+    $fs = $null
     try {
         try {
-            if ($exists) { $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
-            else { $fs = New-Object IO.FileStream($file, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None); $created = $true }
+            $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
         } catch { return "BUSY|$($_.Exception.Message)" }
         try { $same = ((Get-B64 (Read-Handle $fs)) -ceq $wantOld) } catch { return "READ|$($_.Exception.Message)" }
         if (-not $same) { return 'CHANGED|' }
@@ -181,7 +180,7 @@ function Invoke-LockedWrite {
             try {
                 # <test-seam:restore>
                 $fs.Position = 0; $fs.SetLength(0)
-                if ($exists) { $fs.Write($origBytes, 0, $origBytes.Length) }
+                $fs.Write($origBytes, 0, $origBytes.Length)
                 $fs.Flush($true)
                 if ((Get-B64 (Read-Handle $fs)) -cne $wantOld) { throw 'the old settings did not come back' }
                 return "RESTORED|$why"
@@ -189,18 +188,44 @@ function Invoke-LockedWrite {
         }
     } finally {
         if ($fs) { try { $fs.Dispose() } catch { } }
-        # A settings.json this run created and left empty (it failed before or during the write) is removed again.
-        if ($created -and [IO.File]::Exists($file)) { try { if ((New-Object IO.FileInfo $file).Length -eq 0) { [IO.File]::Delete($file) } } catch { } }
+    }
+}
+# No settings.json yet: never create it in place (a failure would leave an empty, invalid file, and cleaning that up
+# could remove a file another program made meanwhile; Codex r4). Write a private temp file next to it, check it
+# through its own handle, then move it into place; the move refuses when a settings.json has appeared meanwhile.
+function Invoke-NewWrite {
+    $tmp = Join-Path $dir ('settings.json.handsup-new-' + [guid]::NewGuid().ToString('N'))
+    $fs = $null; $moved = $false
+    try {
+        try {
+            $fs = New-Object IO.FileStream($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+            $fs.Write($newBytes, 0, $newBytes.Length); $fs.Flush($true)
+            # <test-seam:new-after-write>
+            $chk = (Get-Text (Read-Handle $fs)) | ConvertFrom-Json
+            $e = $chk.extraKnownMarketplaces.ross
+            if ($e.source.source -ne 'github' -or $e.source.repo -ne $repo -or $e.autoUpdate -ne $true -or [string]$chk.env.FORCE_AUTOUPDATE_PLUGINS -ne '1') { throw 'the read-back does not match' }
+            if ((Get-Rest $before) -cne (Get-Rest $chk)) { throw 'other settings changed in the new file' }
+        } catch { return "NEWFAIL|$($_.Exception.Message)" }
+        $fs.Dispose(); $fs = $null
+        # <test-seam:before-move>
+        if ([IO.File]::Exists($file)) { return 'CHANGED|' }
+        try { [IO.File]::Move($tmp, $file); $moved = $true } catch { if ([IO.File]::Exists($file)) { return 'CHANGED|' } return "NEWFAIL|$($_.Exception.Message)" }
+        return 'OK|'
+    } finally {
+        if ($fs) { try { $fs.Dispose() } catch { } }
+        # Only this run's own temp file is ever removed; settings.json itself is never deleted.
+        if (-not $moved -and [IO.File]::Exists($tmp)) { try { [IO.File]::Delete($tmp) } catch { } }
     }
 }
 # <test-seam:before-lock>
-$res = [string](Invoke-LockedWrite)
+$res = if ($exists) { [string](Invoke-LockedWrite) } else { [string](Invoke-NewWrite) }
 $kindOut = $res.Split('|')[0]; $why = $res.Substring($kindOut.Length + 1)
 switch ($kindOut) {
     'OK' { }
     'BUSY' { Refuse 1 "WRITE FAILED: settings.json is in use ($why). Nothing was changed; quit Claude and run this again." }
     'READ' { Refuse 1 "WRITE FAILED: settings.json could not be read again ($why). Nothing was changed." }
     'CHANGED' { Refuse 1 'WRITE FAILED: settings.json changed while this ran. Nothing was changed; run this again.' }
+    'NEWFAIL' { Refuse 1 "WRITE FAILED: the new settings.json could not be written ($why). Nothing was changed." }
     'RESTORED' { Refuse 1 "WRITE FAILED: $why. Your settings were put back as they were." }
     default { Refuse 1 "RESTORE FAILED: $why, and putting the old settings back also failed. Claude's settings file may be damaged; the copy from before this run is settings.json.handsup-bak in the .claude folder. Do not run this again; tell Riaan." }
 }
