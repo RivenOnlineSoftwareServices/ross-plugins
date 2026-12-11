@@ -66,7 +66,7 @@ $bridgeRule = if ($bridgeAsk) {
 } else {
     "The person's ROSS Bridge send setting is auto: a question, a status or an answer the person asked you to send goes without asking them again, unless it commits them to something, reports a decision or shares a link or document, or passes on anything from their private notes or private wiki; show those first and send only after their yes to the exact text. If the Bridge shows its own approval prompt, only the person answers it."
 }
-$bridgeNever = "Whatever the setting, and even with a yes, never send residents' personal details, ID numbers, bank details, passwords, codes, keys or tokens over the Bridge."
+$bridgeNever = "If the person changes bridgeSend later in this chat (with /handsup:settings), their new choice replaces this one from then on. Whatever the setting, and even with a yes, never send residents' personal details, ID numbers, bank details, passwords, codes, keys or tokens over the Bridge."
 
 # The Bridge rule line. With a channel set it is printed on every start: in the briefing, when autoStart is "off"
 # (alone) and when the workspace is misconfigured, so the person's setting and the never-send list hold even when the

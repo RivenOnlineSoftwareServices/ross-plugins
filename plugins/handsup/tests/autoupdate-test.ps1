@@ -229,6 +229,40 @@ $broken = '{ "model": "opus", '
 Reset $broken
 $o = Run
 Check 'invalid settings.json: exit 1, CANNOT READ, file unchanged' ($code -eq 1 -and $o -match 'CANNOT READ' -and ([IO.File]::ReadAllText($file) -eq $broken))
+# Codex r6: JSON that ConvertFrom-Json tolerates but is not JSON is refused too.
+foreach ($bad in @('{ "model": "opus", }', "{ // a comment`n `"model`": `"opus`" }", '{ "a": [1, 2, ] }', '{ "a": 1, "a": 2 }', "{ 'a': 1 }")) {
+    Reset $bad
+    $o = Run
+    Check "not strict JSON ($($bad.Replace("`n", ' '))): exit 1, CANNOT READ, file unchanged" ($code -eq 1 -and $o -match 'CANNOT READ' -and ([IO.File]::ReadAllText($file) -eq $bad))
+}
+# Codex r6: a value PowerShell would change (a long decimal is rounded) is never written back changed.
+$long = '{ "ratio": 1.234567890123456789, "model": "opus" }'
+Reset $long
+$o = Run
+$now = [IO.File]::ReadAllText($file)
+Check "a long decimal: kept digit for digit, or refused with the file unchanged (exit $code)" $(if ($code -eq 0) { $now.Contains('1.234567890123456789') } else { $o -match 'would have changed other settings' -and $now -eq $long })
+# A value PowerShell really does rewrite (an exponent becomes plain digits) is refused, never written back changed.
+$expo = '{ "big": 1e5, "model": "opus" }'
+Reset $expo
+$o = Run
+Check 'a number PowerShell rewrites (1e5): exit 1, WRITE FAILED (would have changed other settings), file unchanged' ($code -eq 1 -and $o -match 'would have changed other settings' -and ([IO.File]::ReadAllText($file) -eq $expo))
+# A date string with an offset and escaped characters either come back exactly or the run refuses; never changed.
+$bs = [string][char]92
+$dates = '{ "when": "2026-12-11T10:00:00+02:00", "esc": "a' + $bs + 'u00e9' + $bs + 'n' + $bs + '"q' + $bs + '"' + $bs + '/", "model": "opus" }'
+if (-not $dates.Contains($bs + 'u00e9')) { throw 'fixture lost its backslashes' }
+Reset $dates
+$o = Run
+$now = [IO.File]::ReadAllText($file)
+$ok = if ($code -eq 0) { $p = $now | ConvertFrom-Json; ($now.Contains('2026-12-11T10:00:00+02:00') -and $p.esc -ceq ("a" + [char]0xe9 + "`n" + '"q"/')) } else { $now -eq $dates }
+Check "a date with an offset and escapes: kept exactly, or refused with the file unchanged (exit $code)" $ok
+# Codex r6: "already on" needs the right TYPES: the number 1 is not the string "1", and 1 is not true.
+foreach ($pair in @(@('FORCE_AUTOUPDATE_PLUGINS as the number 1', '"autoUpdate": true', '1'), @('FORCE_AUTOUPDATE_PLUGINS as true', '"autoUpdate": true', 'true'), @('autoUpdate as the number 1', '"autoUpdate": 1', '"1"'))) {
+    $j = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "github", "repo": "RivenOnlineSoftwareServices/ross-plugins" }, ' + $pair[1] + ' } }, "env": { "FORCE_AUTOUPDATE_PLUGINS": ' + $pair[2] + ' } }'
+    Reset $j
+    $o = Run
+    $p = [IO.File]::ReadAllText($file) | ConvertFrom-Json
+    Check "$($pair[0]): not taken as already on; rewritten with true and the string 1" ($code -eq 0 -and $o -notmatch 'Already on' -and (Is-On ([IO.File]::ReadAllText($file))) -and $p.env.FORCE_AUTOUPDATE_PLUGINS -is [string] -and $p.extraKnownMarketplaces.ross.autoUpdate -is [bool])
+}
 Reset '[1,2]'
 $o = Run
 Check 'settings.json that is not an object: exit 1, CANNOT READ, file unchanged' ($code -eq 1 -and $o -match 'CANNOT READ' -and ([IO.File]::ReadAllText($file) -eq '[1,2]'))
@@ -305,6 +339,7 @@ foreach ($r in $ruleLines) {
 $cut = (Get-RuleLine $settingsSkill '| `bridgeSend` |').Replace('tokens', 'x')
 Check 'Test-NeverList fails when tokens is removed from the settings row' (-not (Test-NeverList $cut))
 Check 'session-brief auto rule keeps private notes and wiki behind a yes' ($brief -match "passes on anything from their private notes or private wiki")
+Check 'Codex r6: a bridgeSend change later in the chat replaces the start-of-chat rule (briefing and settings skill)' ($brief -match 'their new choice replaces this one from then on' -and $settingsSkill -match 'replaces the send setting the briefing named at the start of this chat' -and $settingsSkill -match 'a change to "ask" means every later message in this chat waits for their yes')
 Check 'start step 2 points outbox sending at step 5 (no blanket "without their yes")' ($startSkill -match 'nothing in it is sent unless they pick it in step 5')
 Check 'setup handles RESTORE FAILED: do not run again, tell Riaan' ($setup -match '`RESTORE FAILED`: .*Do not run the command again')
 Check 'library-chat working rules exempt Bridge messages from the general no-send rule' ($brief -match 'except ROSS Bridge messages, which follow the Bridge rule below')

@@ -59,13 +59,123 @@ function Get-Text([byte[]]$bytes) {
     $sr = New-Object IO.StreamReader((New-Object IO.MemoryStream(, $bytes)), (New-Object Text.UTF8Encoding $false), $true)
     try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
 }
+# A strict JSON reader (RFC 8259: no comments, no trailing commas, no duplicate keys) that loses nothing: each
+# number is kept as the exact text it was written with and each string exactly. ConvertFrom-Json accepts more than
+# JSON and can round numbers, so it alone cannot prove the rewrite kept every other setting (Codex r6).
+# Objects become ordered dictionaries, arrays lists, scalars their canonical JSON text.
+$sjNum = New-Object regex '\G-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?'
+function Skip-SjWs { while ($script:sjI -lt $script:sjT.Length -and ' ', "`t", "`n", "`r" -contains [string]$script:sjT[$script:sjI]) { $script:sjI++ } }
+function Get-SjStr([string]$v) {
+    $b = New-Object Text.StringBuilder; [void]$b.Append('"')
+    foreach ($ch in $v.ToCharArray()) {
+        if ($ch -eq '"' -or $ch -eq [char]92) { [void]$b.Append([char]92).Append($ch) }
+        elseif ([int]$ch -lt 32) { [void]$b.Append([char]92).Append('u').Append(([int]$ch).ToString('x4')) }
+        else { [void]$b.Append($ch) }
+    }
+    [void]$b.Append('"'); return $b.ToString()
+}
+function Read-SjString {
+    $t = $script:sjT
+    if ($script:sjI -ge $t.Length -or $t[$script:sjI] -ne '"') { throw 'a string was expected' }
+    $script:sjI++
+    $b = New-Object Text.StringBuilder
+    while ($true) {
+        if ($script:sjI -ge $t.Length) { throw 'a string is not closed' }
+        $ch = $t[$script:sjI]; $script:sjI++
+        if ($ch -eq '"') { return $b.ToString() }
+        if ([int]$ch -lt 32) { throw 'a control character inside a string' }
+        if ($ch -ne [char]92) { [void]$b.Append($ch); continue }
+        if ($script:sjI -ge $t.Length) { throw 'a string is not closed' }
+        $e = [string]$t[$script:sjI]; $script:sjI++
+        switch -CaseSensitive ($e) {
+            '"' { [void]$b.Append('"') } '/' { [void]$b.Append('/') } 'b' { [void]$b.Append([char]8) } 'f' { [void]$b.Append([char]12) }
+            'n' { [void]$b.Append([char]10) } 'r' { [void]$b.Append([char]13) } 't' { [void]$b.Append([char]9) }
+            'u' {
+                if ($script:sjI + 4 -gt $t.Length -or $t.Substring($script:sjI, 4) -notmatch '^[0-9A-Fa-f]{4}$') { throw 'a bad \u escape' }
+                [void]$b.Append([char][Convert]::ToInt32($t.Substring($script:sjI, 4), 16)); $script:sjI += 4
+            }
+            default { if ($e -eq [string][char]92) { [void]$b.Append([char]92) } else { throw 'a bad escape in a string' } }
+        }
+    }
+}
+# The value read is left in $script:sjOut (never returned: PowerShell reshapes lists passed through output).
+function Read-SjValue {
+    Skip-SjWs
+    $t = $script:sjT
+    if ($script:sjI -ge $t.Length) { throw 'a value was expected' }
+    $ch = $t[$script:sjI]
+    if ($ch -eq '{') {
+        $script:sjI++; $o = New-Object Collections.Specialized.OrderedDictionary; Skip-SjWs
+        if ($script:sjI -lt $t.Length -and $t[$script:sjI] -eq '}') { $script:sjI++; $script:sjOut = $o; return }
+        while ($true) {
+            Skip-SjWs; $k = Read-SjString; Skip-SjWs
+            if ($script:sjI -ge $t.Length -or $t[$script:sjI] -ne ':') { throw 'a colon was expected' }
+            $script:sjI++
+            if ($o.Contains($k)) { throw "the key '$k' appears twice" }
+            Read-SjValue; $o.Add($k, $script:sjOut); Skip-SjWs
+            if ($script:sjI -ge $t.Length) { throw 'an object is not closed' }
+            if ($t[$script:sjI] -eq ',') { $script:sjI++; continue }
+            if ($t[$script:sjI] -eq '}') { $script:sjI++; $script:sjOut = $o; return }
+            throw 'a comma or } was expected'
+        }
+    }
+    if ($ch -eq '[') {
+        $script:sjI++; $a = New-Object 'Collections.Generic.List[object]'; Skip-SjWs
+        if ($script:sjI -lt $t.Length -and $t[$script:sjI] -eq ']') { $script:sjI++; $script:sjOut = $a; return }
+        while ($true) {
+            Read-SjValue; $a.Add($script:sjOut); Skip-SjWs
+            if ($script:sjI -ge $t.Length) { throw 'an array is not closed' }
+            if ($t[$script:sjI] -eq ',') { $script:sjI++; continue }
+            if ($t[$script:sjI] -eq ']') { $script:sjI++; $script:sjOut = $a; return }
+            throw 'a comma or ] was expected'
+        }
+    }
+    if ($ch -eq '"') { $script:sjOut = Get-SjStr (Read-SjString); return }
+    foreach ($lit in 'true', 'false', 'null') {
+        if ($script:sjI + $lit.Length -le $t.Length -and $t.Substring($script:sjI, $lit.Length) -ceq $lit) { $script:sjI += $lit.Length; $script:sjOut = $lit; return }
+    }
+    $m = $sjNum.Match($t, $script:sjI)
+    if ($m.Success -and $m.Length -gt 0) { $script:sjI += $m.Length; $script:sjOut = $m.Value; return }
+    throw 'not valid JSON'
+}
+function Read-StrictJson([string]$t) {
+    $script:sjT = $t; $script:sjI = 0
+    Read-SjValue; $v = $script:sjOut; Skip-SjWs
+    if ($script:sjI -ne $t.Length) { throw 'more text after the JSON value' }
+    return , $v
+}
+function Get-SjCanon($v) {
+    # Plain loops: in Windows PowerShell 5.1, @() around a generic List throws "Argument types do not match".
+    $parts = New-Object 'Collections.Generic.List[string]'
+    if ($v -is [Collections.Specialized.OrderedDictionary]) {
+        foreach ($k in $v.Keys) { $parts.Add((Get-SjStr ([string]$k)) + ':' + (Get-SjCanon $v[[object]$k])) }
+        return '{' + [string]::Join(',', $parts.ToArray()) + '}'
+    }
+    if ($v -is [Collections.Generic.List[object]]) {
+        for ($i = 0; $i -lt $v.Count; $i++) { $parts.Add((Get-SjCanon $v[$i])) }
+        return '[' + [string]::Join(',', $parts.ToArray()) + ']'
+    }
+    return [string]$v
+}
+# Everything except the two values this script sets, as lossless canonical text.
+function Get-RestLossless([string]$t) {
+    $tree = Read-StrictJson $t
+    if ($tree -isnot [Collections.Specialized.OrderedDictionary]) { throw 'not a JSON object' }
+    if ($tree.Contains('extraKnownMarketplaces') -and $tree['extraKnownMarketplaces'] -is [Collections.Specialized.OrderedDictionary]) { $tree['extraKnownMarketplaces'].Remove('ross') }
+    if ($tree.Contains('env') -and $tree['env'] -is [Collections.Specialized.OrderedDictionary]) { $tree['env'].Remove('FORCE_AUTOUPDATE_PLUGINS') }
+    foreach ($blk in 'extraKnownMarketplaces', 'env') {
+        if ($tree.Contains($blk) -and ($tree[$blk] -ceq 'null' -or ($tree[$blk] -is [Collections.Specialized.OrderedDictionary] -and $tree[$blk].Count -eq 0))) { $tree.Remove($blk) }
+    }
+    return (Get-SjCanon $tree)
+}
+
 $exists = [IO.File]::Exists($file)
 $text = $null
 if ($exists) {
     # Read ONCE: the text parsed below, the backup and the locked comparison all come from these same bytes.
     try { $origBytes = [IO.File]::ReadAllBytes($file); $text = Get-Text $origBytes } catch { Refuse 1 "CANNOT READ: settings.json could not be read ($($_.Exception.Message)). Nothing was changed." }
     if (-not $text.Trim()) { Refuse 1 'CANNOT READ: settings.json is empty, which is not valid JSON. Nothing was changed.' }
-    try { $s = $text | ConvertFrom-Json } catch { Refuse 1 'CANNOT READ: settings.json is not valid JSON. Nothing was changed.' }
+    try { $null = Read-StrictJson $text; $s = $text | ConvertFrom-Json } catch { Refuse 1 'CANNOT READ: settings.json is not valid JSON. Nothing was changed.' }
     if (-not (Is-Obj $s)) { Refuse 1 'CANNOT READ: settings.json does not hold a JSON object. Nothing was changed.' }
 } else { $s = New-Object pscustomobject }
 
@@ -116,14 +226,15 @@ elseif ($kind -eq 'github' -and [string](Get-Prop $cur 'repo') -eq $repo) { $was
 else { Refuse 2 $other }
 
 # 4. Already done? Then write nothing.
-if ($was -eq 'github' -and (Get-Prop $entry 'autoUpdate') -eq $true -and [string](Get-Prop $envBlock 'FORCE_AUTOUPDATE_PLUGINS') -eq '1' -and -not (Has-Prop $cur 'ref')) {
+# (Types are checked, not just values: PowerShell counts the number 1 as equal to $true and to "1"; Codex r6.)
+$au = Get-Prop $entry 'autoUpdate'; $fv = Get-Prop $envBlock 'FORCE_AUTOUPDATE_PLUGINS'
+if ($was -eq 'github' -and $au -is [bool] -and $au -and $fv -is [string] -and $fv -ceq '1' -and -not (Has-Prop $cur 'ref')) {
     Say 'AUTO-UPDATE ON'
     Say 'Already on: nothing needed changing.'
     exit 0
 }
 
 # 5. Change only the two values. (A "ref" pin on the GitHub source is dropped: it would stop updates.)
-$before = if ($exists) { $text | ConvertFrom-Json } else { New-Object pscustomobject }
 if ($null -eq $ekm) { $ekm = New-Object pscustomobject; $s | Add-Member -NotePropertyName 'extraKnownMarketplaces' -NotePropertyValue $ekm -Force }
 $new = [pscustomobject][ordered]@{ source = [pscustomobject][ordered]@{ source = 'github'; repo = $repo }; autoUpdate = $true }
 $ekm | Add-Member -NotePropertyName 'ross' -NotePropertyValue $new -Force
@@ -131,17 +242,9 @@ if ($null -eq $envBlock) { $envBlock = New-Object pscustomobject; $s | Add-Membe
 $envBlock | Add-Member -NotePropertyName 'FORCE_AUTOUPDATE_PLUGINS' -NotePropertyValue '1' -Force
 try { $json = $s | ConvertTo-Json -Depth 100 } catch { Refuse 1 "WRITE FAILED: the new settings could not be prepared ($($_.Exception.Message)). Nothing was changed." }
 
-# Everything except the two values must come back exactly as it was parsed (compared as canonical JSON).
-function Get-Rest($o) {
-    $c = ($o | ConvertTo-Json -Depth 100 -Compress) | ConvertFrom-Json
-    if (Is-Obj (Get-Prop $c 'extraKnownMarketplaces')) { $c.extraKnownMarketplaces.PSObject.Properties.Remove('ross') }
-    if (Is-Obj (Get-Prop $c 'env')) { $c.env.PSObject.Properties.Remove('FORCE_AUTOUPDATE_PLUGINS') }
-    foreach ($blk in 'extraKnownMarketplaces', 'env') {
-        if ((Has-Prop $c $blk) -and ($null -eq (Get-Prop $c $blk) -or @((Get-Prop $c $blk).PSObject.Properties).Count -eq 0)) { $c.PSObject.Properties.Remove($blk) }
-    }
-    return ($c | ConvertTo-Json -Depth 100 -Compress)
-}
-try { $same = ((Get-Rest $before) -ceq (Get-Rest ($json | ConvertFrom-Json))) } catch { $same = $false }
+# Everything except the two values must come back exactly as written in the original file: every key, string and
+# number text, compared losslessly. If PowerShell would change anything (say, round a long decimal), refuse.
+try { $restBefore = Get-RestLossless $(if ($exists) { $text } else { '{}' }); $same = ($restBefore -ceq (Get-RestLossless $json)) } catch { $same = $false }
 if (-not $same) { Refuse 1 'WRITE FAILED: rewriting settings.json would have changed other settings. Nothing was changed; tell Riaan.' }
 
 # 6. Back up (a failed backup stops here, before anything is written), then write (UTF-8, no BOM) while holding
@@ -170,10 +273,10 @@ function Invoke-LockedWrite {
         try {
             $fs.Position = 0; $fs.SetLength(0); $fs.Write($newBytes, 0, $newBytes.Length); $fs.Flush($true)
             # <test-seam:after-write>
-            $chk = (Get-Text (Read-Handle $fs)) | ConvertFrom-Json
+            $readText = Get-Text (Read-Handle $fs); $chk = $readText | ConvertFrom-Json
             $e = $chk.extraKnownMarketplaces.ross
             if ($e.source.source -ne 'github' -or $e.source.repo -ne $repo -or $e.autoUpdate -ne $true -or [string]$chk.env.FORCE_AUTOUPDATE_PLUGINS -ne '1') { throw 'the read-back does not match' }
-            if ((Get-Rest $before) -cne (Get-Rest $chk)) { throw 'other settings changed on disk' }
+            if ($restBefore -cne (Get-RestLossless $readText)) { throw 'other settings changed on disk' }
             return 'OK|'
         } catch {
             $why = $_.Exception.Message
@@ -201,10 +304,10 @@ function Invoke-NewWrite {
             $fs = New-Object IO.FileStream($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
             $fs.Write($newBytes, 0, $newBytes.Length); $fs.Flush($true)
             # <test-seam:new-after-write>
-            $chk = (Get-Text (Read-Handle $fs)) | ConvertFrom-Json
+            $readText = Get-Text (Read-Handle $fs); $chk = $readText | ConvertFrom-Json
             $e = $chk.extraKnownMarketplaces.ross
             if ($e.source.source -ne 'github' -or $e.source.repo -ne $repo -or $e.autoUpdate -ne $true -or [string]$chk.env.FORCE_AUTOUPDATE_PLUGINS -ne '1') { throw 'the read-back does not match' }
-            if ((Get-Rest $before) -cne (Get-Rest $chk)) { throw 'other settings changed in the new file' }
+            if ($restBefore -cne (Get-RestLossless $readText)) { throw 'other settings changed in the new file' }
         } catch { return "NEWFAIL|$($_.Exception.Message)" }
         $fs.Dispose(); $fs = $null
         # <test-seam:before-move>
