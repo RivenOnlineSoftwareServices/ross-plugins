@@ -57,7 +57,7 @@ function Refuse([int]$code, [string]$msg) { Say $msg; exit $code }
 $exists = [IO.File]::Exists($file)
 $text = $null
 if ($exists) {
-    try { $text = [IO.File]::ReadAllText($file) } catch { Refuse 1 "CANNOT READ: settings.json could not be read ($($_.Exception.Message)). Nothing was changed." }
+    try { $origBytes = [IO.File]::ReadAllBytes($file); $text = [IO.File]::ReadAllText($file) } catch { Refuse 1 "CANNOT READ: settings.json could not be read ($($_.Exception.Message)). Nothing was changed." }
     if (-not $text.Trim()) { Refuse 1 'CANNOT READ: settings.json is empty, which is not valid JSON. Nothing was changed.' }
     try { $s = $text | ConvertFrom-Json } catch { Refuse 1 'CANNOT READ: settings.json is not valid JSON. Nothing was changed.' }
     if (-not (Is-Obj $s)) { Refuse 1 'CANNOT READ: settings.json does not hold a JSON object. Nothing was changed.' }
@@ -138,23 +138,56 @@ function Get-Rest($o) {
 try { $same = ((Get-Rest $before) -ceq (Get-Rest ($json | ConvertFrom-Json))) } catch { $same = $false }
 if (-not $same) { Refuse 1 'WRITE FAILED: rewriting settings.json would have changed other settings. Nothing was changed; tell Riaan.' }
 
-# 6. Back up (a failed backup stops here, before anything is written), write (UTF-8, no BOM), read back.
+# 6. Back up (a failed backup stops here, before anything is written), then write (UTF-8, no BOM) while holding
+#    settings.json locked, and only if it still holds exactly what was read: Claude or another program may have
+#    saved it while this ran, and that change must not be overwritten. Then read it back.
+function Get-B64($bytes) { if ($null -eq $bytes) { return '' } return [Convert]::ToBase64String([byte[]]$bytes) }
 if ($exists) {
-    try { [IO.File]::Copy($file, $bak, $true) } catch { Refuse 1 "WRITE FAILED: the backup copy could not be made ($($_.Exception.Message)). Nothing was changed." }
-    if ([IO.File]::ReadAllText($bak) -cne $text) { Refuse 1 'WRITE FAILED: the backup copy does not match settings.json. Nothing was changed.' }
+    try {
+        [IO.File]::WriteAllBytes($bak, [byte[]]$origBytes)
+        if ((Get-B64 ([IO.File]::ReadAllBytes($bak))) -cne (Get-B64 $origBytes)) { throw 'the backup copy does not match settings.json' }
+    } catch { Refuse 1 "WRITE FAILED: the backup copy could not be made ($($_.Exception.Message)). Nothing was changed." }
+}
+# Test seam only: the test suite sets this (with its Git seam) to change settings.json just before the locked write.
+if ($env:HANDSUP_TEST_CHANGE_BEFORE_WRITE -and $env:HANDSUP_TEST_GIT_DIR) { [IO.File]::AppendAllText($file, ' ') }
+$newBytes = (New-Object Text.UTF8Encoding $false).GetBytes($json)
+$fs = $null
+try {
+    if ($exists) { $fs = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+    else { $fs = New-Object IO.FileStream($file, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None) }
+} catch {
+    if ($fs) { $fs.Dispose() }
+    Refuse 1 "WRITE FAILED: settings.json is in use or changed while this ran ($($_.Exception.Message)). Nothing was changed; quit Claude and run this again."
+}
+$ms = New-Object IO.MemoryStream
+$fs.CopyTo($ms)
+if ((Get-B64 $ms.ToArray()) -cne (Get-B64 $(if ($exists) { $origBytes } else { $null }))) {
+    $fs.Dispose()
+    Refuse 1 'WRITE FAILED: settings.json changed while this ran. Nothing was changed; run this again.'
 }
 try {
-    [IO.File]::WriteAllText($file, $json, (New-Object Text.UTF8Encoding $false))
+    $fs.Position = 0
+    $fs.SetLength(0)
+    $fs.Write($newBytes, 0, $newBytes.Length)
+    $fs.Flush()
+    $fs.Dispose(); $fs = $null
+    # Test seam only (with the Git seam): fail after the write; 'lock' also makes the file read-only so the
+    # restore fails too.
+    if ($env:HANDSUP_TEST_FAIL_AFTER_WRITE -and $env:HANDSUP_TEST_GIT_DIR) {
+        if ($env:HANDSUP_TEST_FAIL_AFTER_WRITE -eq 'lock') { (Get-Item -LiteralPath $file).IsReadOnly = $true }
+        throw 'test failure after the write'
+    }
     $chk = [IO.File]::ReadAllText($file) | ConvertFrom-Json
     $e = $chk.extraKnownMarketplaces.ross
     if ($e.source.source -ne 'github' -or $e.source.repo -ne $repo -or $e.autoUpdate -ne $true -or [string]$chk.env.FORCE_AUTOUPDATE_PLUGINS -ne '1') { throw 'the read-back does not match' }
     if ((Get-Rest $before) -cne (Get-Rest $chk)) { throw 'other settings changed on disk' }
 } catch {
     $why = $_.Exception.Message
-    # Put back what this run backed up (or remove the file this run created), then check that it worked.
+    if ($fs) { try { $fs.Dispose() } catch {} }
+    # Put back exactly what was read (or remove the file this run created), then check that it worked.
     $restored = $false
     try {
-        if ($exists) { [IO.File]::Copy($bak, $file, $true); $restored = ([IO.File]::ReadAllText($file) -ceq $text) }
+        if ($exists) { [IO.File]::WriteAllBytes($file, [byte[]]$origBytes); $restored = ((Get-B64 ([IO.File]::ReadAllBytes($file))) -ceq (Get-B64 $origBytes)) }
         else { if ([IO.File]::Exists($file)) { [IO.File]::Delete($file) }; $restored = -not [IO.File]::Exists($file) }
     } catch { $restored = $false }
     if ($restored) { Refuse 1 "WRITE FAILED: $why. Your settings were put back as they were." }

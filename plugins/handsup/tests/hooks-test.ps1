@@ -928,9 +928,21 @@ Set-Content $cmPath @('<!-- handsup:begin -->', '- You never send any of them; t
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
 $t2 = $r.Out.Substring($r.Out.LastIndexOf('===== END TEXT'))
 Check 'older CLAUDE.md block (no bridgeSend) with a channel: the briefing carries the current Bridge rule after the marker and suggests setup' ($t2 -match 'HANDSUP INSTRUCTION: The workspace CLAUDE.md was written by an older HandsUp setup' -and $t2 -match 'send setting is auto' -and $t2 -match 'never send residents' -and $t2 -match '/handsup:setup once')
-Set-Content $cmPath @('<!-- handsup:begin -->', '- ROSS Bridge messages follow `bridgeSend` in handsup.json', '<!-- handsup:end -->') -Encoding UTF8
+Set-Content $cmPath @('<!-- handsup:begin -->', '- ROSS Bridge messages follow `bridgeSend` in handsup.json', '<!-- handsup:bridge-rule 1 -->', '<!-- handsup:end -->') -Encoding UTF8
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
-Check 'a 0.3.8 CLAUDE.md block (names bridgeSend): no older-setup line' ($r.Out -notmatch 'written by an older HandsUp setup')
+Check 'a 0.3.8 CLAUDE.md block (carries the bridge-rule 1 marker): no older-setup line' ($r.Out -notmatch 'written by an older HandsUp setup')
+# Codex r2: naming bridgeSend is not enough; only the versioned marker counts.
+Set-Content $cmPath @('<!-- handsup:begin -->', '- Bridge messages: see bridgeSend', '<!-- handsup:end -->') -Encoding UTF8
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
+Check 'an old block that mentions bridgeSend but has no marker still gets the current Bridge rule' ($r.Out -match 'written by an older HandsUp setup' -and $r.Out -match 'never send residents')
+# Codex r2: with autoStart off, an old block and a channel still get the Bridge rule, and only that.
+$c2.settings | Add-Member autoStart 'off' -Force; ($c2 | ConvertTo-Json -Depth 6) | Set-Content $cfgPath -Encoding UTF8
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
+Check 'autoStart off with an old block and a channel: only the Bridge rule is printed' ($r.Out -match 'the briefing itself is off' -and $r.Out -match 'written by an older HandsUp setup' -and $r.Out -match 'never send residents' -and $r.Out -notmatch 'BEGIN TEXT' -and $r.Out -notmatch 'FIRST reply')
+Set-Content $cmPath @('<!-- handsup:begin -->', '- current', '<!-- handsup:bridge-rule 1 -->', '<!-- handsup:end -->') -Encoding UTF8
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
+Check 'autoStart off with a current block: prints nothing' (-not $r.Out.Trim())
+$c2.settings | Add-Member autoStart 'greet' -Force; ($c2 | ConvertTo-Json -Depth 6) | Set-Content $cfgPath -Encoding UTF8
 Set-Content $cmPath @('<!-- handsup:begin -->', '- bridgeSend', '<!-- handsup:end -->', '<!-- handsup:begin -->') -Encoding UTF8
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
 Check 'broken markers (two begins) with a channel: the current Bridge rule is carried' ($r.Out -match 'written by an older HandsUp setup \(or its HandsUp block is missing or damaged\)' -and $r.Out -match 'send setting is auto')
@@ -941,6 +953,9 @@ $c2.bridgeChannel = $null; ($c2 | ConvertTo-Json -Depth 6) | Set-Content $cfgPat
 Set-Content $cmPath @('<!-- handsup:begin -->', '- old', '<!-- handsup:end -->') -Encoding UTF8
 $r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
 Check 'no Bridge channel: no older-setup Bridge line even with an old block' ($r.Out -notmatch 'written by an older HandsUp setup')
+$c2.settings | Add-Member autoStart 'off' -Force; ($c2 | ConvertTo-Json -Depth 6) | Set-Content $cfgPath -Encoding UTF8
+$r = Run-Hook 'session-brief.ps1' (@{ cwd = $ws; source = 'startup' } | ConvertTo-Json -Compress)
+Check 'autoStart off with no channel and an old block: prints nothing' (-not $r.Out.Trim())
 [IO.File]::WriteAllText($cfgPath, $cfgKeep)
 if ($null -ne $cmKeep) { [IO.File]::WriteAllText($cmPath, $cmKeep) } else { Remove-Item -LiteralPath $cmPath -ErrorAction SilentlyContinue }
 Check 'outbox guardrail follows bridgeSend (auto by default) and keeps the never-send list'($tail -match 'send one only when the person picks it' -and $tail -match 'send setting is auto' -and $tail -match 'never send residents' -and $tail -notmatch 'unless the person approves the exact text')

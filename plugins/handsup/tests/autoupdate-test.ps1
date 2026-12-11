@@ -128,11 +128,32 @@ Reset $zip
 $o = Run
 Check 'an old backup is replaced by this run''s own copy, never restored over the settings' ($code -eq 0 -and ([IO.File]::ReadAllText($bak) -eq $zip) -and (Is-On ([IO.File]::ReadAllText($file))))
 
-# 3d. Codex r1 P1: the write fails and the restore fails too (settings.json is read-only): say so, never "put back".
+# 3d. Codex r1 P1: the write fails and the restore fails too: say so, never "put back".
+Reset $zip
+$env:HANDSUP_TEST_FAIL_AFTER_WRITE = 'lock'
+try { $o = Run -GitInstalledNotOnPath } finally { Remove-Item Env:HANDSUP_TEST_FAIL_AFTER_WRITE -ErrorAction SilentlyContinue; (Get-Item -LiteralPath $file).IsReadOnly = $false }
+Check 'write and restore both fail: exit 1, RESTORE FAILED (not "put back"), backup holds the original' ($code -eq 1 -and $o -match 'RESTORE FAILED' -and $o -notmatch 'put back as they were' -and ([IO.File]::ReadAllText($bak) -eq $zip))
+# The write fails but the restore works: the settings are back byte for byte.
+Reset $zip
+$env:HANDSUP_TEST_FAIL_AFTER_WRITE = 'throw'
+try { $o = Run -GitInstalledNotOnPath } finally { Remove-Item Env:HANDSUP_TEST_FAIL_AFTER_WRITE -ErrorAction SilentlyContinue }
+Check 'write fails, restore works: exit 1, WRITE FAILED ... put back, file equals the original' ($code -eq 1 -and $o -match 'WRITE FAILED' -and $o -match 'put back as they were' -and ([IO.File]::ReadAllText($file) -eq $zip))
+# A read-only settings.json cannot be opened for writing: refused before anything is written.
 Reset $zip
 (Get-Item -LiteralPath $file).IsReadOnly = $true
 try { $o = Run } finally { (Get-Item -LiteralPath $file).IsReadOnly = $false }
-Check 'write and restore both fail: exit 1, RESTORE FAILED (not "put back"), backup holds the original' ($code -eq 1 -and $o -match 'RESTORE FAILED' -and $o -notmatch 'put back as they were' -and ([IO.File]::ReadAllText($bak) -eq $zip) -and ([IO.File]::ReadAllText($file) -eq $zip))
+Check 'read-only settings.json: exit 1, WRITE FAILED, nothing changed' ($code -eq 1 -and $o -match 'WRITE FAILED' -and $o -match 'Nothing was changed' -and ([IO.File]::ReadAllText($file) -eq $zip))
+
+# 3d2. Codex r2: settings.json changed by someone else while this ran is never overwritten.
+Reset $zip
+$env:HANDSUP_TEST_CHANGE_BEFORE_WRITE = '1'
+try { $o = Run -GitInstalledNotOnPath } finally { Remove-Item Env:HANDSUP_TEST_CHANGE_BEFORE_WRITE -ErrorAction SilentlyContinue }
+Check 'changed while running: exit 1, WRITE FAILED, the other change kept, ours not written' ($code -eq 1 -and $o -match 'changed while this ran' -and ([IO.File]::ReadAllText($file) -eq ($zip + ' ')))
+# Held open by another program without sharing: refused, nothing written.
+Reset $zip
+$hold = New-Object IO.FileStream($file, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+try { $o = Run } finally { $hold.Dispose() }
+Check 'settings.json held open by another program: exit 1, WRITE FAILED, unchanged' ($code -eq 1 -and $o -match 'WRITE FAILED' -and ([IO.File]::ReadAllText($file) -eq $zip))
 
 # 3e. Codex r1 P1: a folder registered as "ross" that is not a copy of this repository is left alone.
 $strangeJson = '{ "extraKnownMarketplaces": { "ross": { "source": { "source": "directory", "path": "' + $strange.Replace('\', '\\') + '" } } } }'
@@ -239,10 +260,29 @@ Check 'the auto-update command in setup is exactly the launcher for auto-update'
 $startSkill = Get-Content -LiteralPath (Join-Path $plugin 'skills\start\SKILL.md') -Raw -Encoding UTF8
 $brief = Get-Content -LiteralPath (Join-Path $plugin 'scripts\session-brief.ps1') -Raw -Encoding UTF8
 $readme = Get-Content -LiteralPath (Join-Path $repoRoot 'README.md') -Raw -Encoding UTF8
-foreach ($pair in @(@('setup CLAUDE.md block', $setup), @('setup Bridge question', ($setup -split 'only when there is a channel')[1]), @('settings skill', $settingsSkill), @('start step 5', $startSkill), @('session-brief', $brief), @('README', $readme))) {
-    $t = [string]$pair[1]
-    Check "never-send list is complete in $($pair[0]) (personal details, ID, bank, passwords, codes, keys, tokens)" ($t -match 'personal details' -and $t -match 'ID n' -and $t -match 'bank' -and $t -match 'passwords' -and $t -match 'codes' -and $t -match 'keys' -and $t -match 'tokens')
+# Codex r2: each check is scoped to the one line that carries the rule, not the whole file.
+function Get-RuleLine([string]$text, [string]$anchor) {
+    $hits = @(($text -split "`n") | Where-Object { $_.Contains($anchor) })
+    if ($hits.Count -ne 1) { return '' }
+    return $hits[0]
 }
+function Test-NeverList([string]$t) { return ($t -match 'personal details' -and $t -match 'ID numbers' -and $t -match 'bank details' -and $t -match 'passwords' -and $t -match 'codes' -and $t -match 'keys' -and $t -match 'tokens') }
+$ruleLines = @(
+    @('setup Bridge question', $setup, '- only when there is a channel and the existing `handsup.json` `settings` has no `bridgeSend`', $true),
+    @('setup CLAUDE.md Bridge bullet', $setup, '- The ROSS Bridge, when connected', $true),
+    @('settings table row', $settingsSkill, '| `bridgeSend` |', $true),
+    @('start step 5', $startSkill, '5. **ROSS Bridge.**', $true),
+    @('session-brief $bridgeNever', $brief, '$bridgeNever = ', $false),
+    @('README settings bullet', $readme, '- **`/handsup:settings`**', $true))
+foreach ($r in $ruleLines) {
+    $line = Get-RuleLine ([string]$r[1]) ([string]$r[2])
+    Check "never-send list is complete in the $($r[0]) line (personal details, ID numbers, bank details, passwords, codes, keys, tokens)" (Test-NeverList $line)
+    if ($r[3]) { Check "the $($r[0]) line keeps private notes behind a yes" ($line -match 'private notes') }
+}
+# The scoped check must fail when one item is missing (shows it is not matching the whole file).
+$cut = (Get-RuleLine $settingsSkill '| `bridgeSend` |').Replace('tokens', 'x')
+Check 'Test-NeverList fails when tokens is removed from the settings row' (-not (Test-NeverList $cut))
+Check 'session-brief auto rule keeps private notes and wiki behind a yes' ($brief -match "passes on anything from their private notes or private wiki")
 Check 'start step 2 points outbox sending at step 5 (no blanket "without their yes")' ($startSkill -match 'nothing in it is sent unless they pick it in step 5')
 Check 'setup handles RESTORE FAILED: do not run again, tell Riaan' ($setup -match '`RESTORE FAILED`: .*Do not run the command again')
 Check 'library-chat working rules exempt Bridge messages from the general no-send rule' ($brief -match 'except ROSS Bridge messages, which follow the Bridge rule below')
