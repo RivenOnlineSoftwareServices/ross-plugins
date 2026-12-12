@@ -61,6 +61,7 @@ function Get-HandsUpSetting($cfg, [string]$name, $default) {
     #   autoStart  "greet" | "quiet" | "off"  (default "greet")
     #   autoLog    true | false                (default true)
     #   changedFilesDays  0-30, 0 = off        (default 7)
+    #   bridgeSend "auto" | "ask"              (default "auto"; 0.3.8)
     # A value of the wrong type or outside its allowed values (for example
     # "autoLog": "false" as a string) is ignored and the default is used.
     if ($cfg -and $cfg.settings -and ($cfg.settings.PSObject.Properties.Name -contains $name)) {
@@ -77,6 +78,7 @@ function Get-HandsUpSetting($cfg, [string]$name, $default) {
         }
         if ($default -is [string]) {
             if ($v -is [string] -and $name -eq 'autoStart' -and @('greet', 'quiet', 'off') -notcontains $v.ToLowerInvariant()) { return $default }
+            if ($v -is [string] -and $name -eq 'bridgeSend' -and @('auto', 'ask') -notcontains $v.ToLowerInvariant()) { return $default }
             if ($v -is [string]) { return $v }
             return $default
         }
