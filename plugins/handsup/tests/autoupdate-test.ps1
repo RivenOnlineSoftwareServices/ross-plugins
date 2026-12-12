@@ -405,7 +405,7 @@ Check 'Test-NeverList fails when tokens is removed from the settings row' (-not 
 Check 'session-brief auto rule keeps private notes and wiki behind a yes' ($brief -match "passes on anything from their private notes or private wiki")
 Check 'Codex r6: a bridgeSend change later in the chat replaces the start-of-chat rule (briefing and settings skill)' ($brief -match 'their new choice replaces this one from then on' -and $settingsSkill -match 'replaces the send setting the briefing named at the start of this chat' -and $settingsSkill -match 'a change to "ask" means every later message in this chat waits for their yes')
 Check 'start step 2 points outbox sending at step 5 (no blanket "without their yes")' ($startSkill -match 'nothing in it is sent unless they pick it in step 5')
-Check 'setup handles CHECK NEEDED: do not run again, tell Riaan' ($setup -match '`CHECK NEEDED`: .*Do not run the command again')
+Check 'setup handles CHECK NEEDED: do not run again, tell Riaan' ($setup -match '`CHECK NEEDED`: .*Do not run the command again' -and $setup -match '`CHECK NEEDED`: .*do not edit the file yourself, give the exact line and tell them to send it to Riaan now')
 Check 'Codex PR 17 r1: every outbox line needs a yes to its exact text, whatever bridgeSend says' ($startSkill -match 'every line goes only after their yes to its exact text, whatever `bridgeSend` says')
 Check 'library-chat working rules exempt Bridge messages from the general no-send rule' ($brief -match 'except ROSS Bridge messages, which follow the Bridge rule below')
 $runPs1 = Get-Content -LiteralPath (Join-Path $plugin 'scripts\run.ps1') -Raw
