@@ -1,0 +1,84 @@
+# The repository's full test run (README "Tests") on a hosted Windows machine, for one pull request.
+# HandsUp is Windows-only (Windows PowerShell 5.1, NTFS, Office files), so the Air cannot run it: this is the
+# second machine for C6 next to the Zenbook (rule #42, Windows-only repositories clause).
+#
+# It runs ONLY when started for a PR, normally by scripts/merge-ready.ps1 once the PR is ready to merge: pushes
+# start nothing (rule #27: a hosted run is for a merge-ready PR only).
+# It tests exactly the head commit it is given merged into exactly the base commit it is given, and fails if the
+# PR's head has moved. The run's name is rendered by GitHub from the run's own inputs (PR, head, base and a
+# one-time id), so the script finds ITS run and can see exactly what that run was given.
+# No clashes: one run per PR at a time (a newer run for the same PR cancels the older); different PRs never share
+# a group. Nothing runs on anyone's laptop.
+name: windows-tests
+run-name: windows-tests PR ${{ inputs.pr }} head ${{ inputs.head_sha }} base ${{ inputs.base_sha }} id ${{ inputs.nonce }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: 'Pull request number'
+        required: true
+      head_sha:
+        description: 'The PR head commit to test (40 hex)'
+        required: true
+      base_sha:
+        description: 'The base branch commit to merge it into (40 hex)'
+        required: true
+      nonce:
+        description: 'One-time id that names this run (scripts/merge-ready.ps1 sets it)'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-tests-pr-${{ inputs.pr }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: inputs
+        shell: powershell
+        env:
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+          NONCE: ${{ inputs.nonce }}
+        run: |
+          # The PR number must be canonical (no leading zero): the concurrency group is named from it, so "010" would
+          # escape PR 10's group. Such a run stops here, before anything is tested.
+          if ($env:PR -cnotmatch '^[1-9][0-9]{0,6}$' -or $env:HEAD_SHA -cnotmatch '^[0-9a-f]{40}$' -or
+              $env:BASE_SHA -cnotmatch '^[0-9a-f]{40}$' -or $env:NONCE -cnotmatch '^[0-9a-f]{32}$') {
+            'The inputs are not a canonical PR number, two 40-character commit ids and a 32-character id.'; exit 1
+          }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.base_sha }}
+          fetch-depth: 0
+      - name: merge the PR head into the base
+        shell: powershell
+        env:
+          PR: ${{ inputs.pr }}
+          HEAD_SHA: ${{ inputs.head_sha }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          git fetch --no-tags origin "+refs/pull/$($env:PR)/head:refs/remotes/pr/head"
+          if ($LASTEXITCODE -ne 0) { "PR $($env:PR) could not be fetched."; exit 1 }
+          $got = (git rev-parse refs/remotes/pr/head).Trim()
+          if ($got -ne $env:HEAD_SHA) { "PR $($env:PR) head is now $got, not $($env:HEAD_SHA): it moved. Run merge-ready again."; exit 1 }
+          # The runner has no git identity; a merge needs one even with --no-commit.
+          git -c user.name=windows-tests -c user.email=windows-tests@invalid merge --no-ff --no-commit $env:HEAD_SHA
+          if ($LASTEXITCODE -ne 0) { "$($env:HEAD_SHA) does not merge cleanly into $($env:BASE_SHA)."; exit 1 }
+          "Testing PR $($env:PR): head $($env:HEAD_SHA) merged into base $($env:BASE_SHA)."
+      - name: 'test: handsup auto-update'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File plugins\handsup\tests\autoupdate-test.ps1 -Root "$env:RUNNER_TEMP\hu-autoupdate"
+      - name: 'test: handsup hooks'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File plugins\handsup\tests\hooks-test.ps1 -Scripts "$env:GITHUB_WORKSPACE\plugins\handsup\scripts" -Root "$env:RUNNER_TEMP\hu-hooks"
+      - name: 'test: handsup library map and inputs'
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File plugins\handsup\tests\libmap-test.ps1 -Root "$env:RUNNER_TEMP\hu-libmap"

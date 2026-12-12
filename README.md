@@ -32,6 +32,18 @@ Setup asks once whether HandsUp may keep itself up to date (recommended). On yes
 
 **Moving an older zip or folder install to GitHub (once).** In PowerShell: install Git (`winget install --id Git.Git -e --source winget --accept-package-agreements --accept-source-agreements`, click Yes), then run HandsUp's `auto-update` script from GitHub (the exact line is in the scheme's setup guide), then quit Claude fully and open it again. HandsUp stays installed; it is not removed and re-added.
 
+## Tests
+
+Run from the repository root on Windows, under Windows PowerShell 5.1. Each test takes a scratch folder of its own and wipes it on every run; it refuses any folder that is not its own.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File plugins\handsup\tests\autoupdate-test.ps1 -Root $env:TEMP\hu-autoupdate
+powershell -NoProfile -ExecutionPolicy Bypass -File plugins\handsup\tests\hooks-test.ps1 -Scripts $PWD\plugins\handsup\scripts -Root $env:TEMP\hu-hooks
+powershell -NoProfile -ExecutionPolicy Bypass -File plugins\handsup\tests\libmap-test.ps1 -Root $env:TEMP\hu-libmap
+```
+
+The same run happens on hosted Windows (`.github/workflows/windows-tests.yml`) only when started for a pull request; pushes start nothing. When a PR is ready to merge, run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\merge-ready.ps1 -Pr <number> -Comment`. It tests the PR's head merged into its base branch's tip, checks that neither moved, and posts the result line on the PR. Exit 0 means passed, 1 a test failed, 2 could not tell. One run per PR at a time: a second call cancels the first call's run. The line holds only while the PR's base branch and that branch's tip are the ones it names: check both again right before merging (the script's header shows how), then merge with `--match-head-commit` and the head sha from the line.
+
 ## Security
 
 - Every change to this repository is reviewed before release; `main` is protected.
